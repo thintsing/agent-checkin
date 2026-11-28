@@ -7,6 +7,54 @@
 
 ---
 
+## [2026-11-28 12:30] WorkBuddy(阿拾) —— 豆包工作「每日签到」活动已被官方下线（真机取证），配方停用止损；验证门 364 全绿
+
+**现象**：大哥报「豆包工作没有签到成功」。`logs/checkin-2026-11-28.log` 全天 8 次
+`no_action | 服务端暂未开放（code=710010702）`，而且**只有 4 行**（端口就绪 → 直接返回）。
+对比 11-27 的成功路径：`bridge 调接口被拒，改点页面按钮「立即签到」兜底 → success`。
+
+### 真因：活动结构变更，不是代码缺陷
+真机只读取证（CDP 开活动页 + 直接调 detail 接口）：
+
+| 项 | 11-27 及以前 | 11-28 实测 |
+|---|---|---|
+| 活动页 | 「每天签到领 200 额度」 | **「邀好友免费领额度」**；可点文本只有 立即领 / 去完成 / 立即参与 / 活动规则 |
+| `detail.tasks` | 含 `daily_signin` | **已无 daily_signin**；只剩 `c2b_guide` / `pc_task_complete_work_task_daily` / `select_work_fields` / `pc_task_generate_document_v2` / `generate_excel_v2` / `generate_ppt_v2` / `create_schedule_v2` |
+| `data` 新增 | — | `fission_campaign`（邀好友）、`milestones` |
+| `status_js` | `hasIssued` 反映 task_status | `hasIssued:false`（找不到任务） |
+| `claim` | 偶发 710010702（当天闸门没开） | **恒 710010702** |
+
+⇒ 兜底 `_claim_by_clicking_page` 找不到「立即签到」⇒ 按设计返回 None、保留原结论。
+**这个设计是对的**：不能为了"签上"去点「立即领」「去完成」那些属于**别的活动**的按钮 —— 那是假成功。
+
+### 处置
+- `recipes/doubaowork.yaml`：`enabled: true` → **`enabled: false`**（`mode: client`、client 段、判据、
+  兜底按钮全部保留）。引擎的过滤条件就是 `enabled`，停一条即可，不必改 mode。
+- 头部注释补完整取证段 + 恢复条件：活动回来改回 `true`，自检口径 = `detail.tasks` 里重新出现
+  `campaign_code == "daily_signin"`。
+- 新守卫 `test_site_is_disabled_because_the_daily_signin_campaign_is_gone`：
+  钉住 `enabled is False` + 四个取证关键词。**活动回来要连这条断言一起改**（有意的摩擦，
+  免得有人顺手改回 true 又让它每天空转十几次）。
+
+### 验证
+- 验证门 **Ran 364 tests / OK**（363 + 1）。
+- 其他 7 站今天全部 `success`（dumate / trae / workbuddy / minimax-code / teleagent）；qoder 两站仍是
+  11-19 的资格收紧问题（`no_action`，已知、非缺陷）。
+- 停用后每天 11 次空转与 QQ 噪音自动消失（8 次 → 0）。
+
+### 顺带：11-21 那个修复的首次实证（验收入口闭环）
+`recipes/qoder.yaml` 出现未提交改动 = 9347 → **9348**（11-21 14:12 驱动换端口时写回）。
+日志实锤：`2026-11-21 14:12:34 WARNING [qoder] 启动入口已同步到新端口 9348（换端口后必须同步…）`，
+三处 lnk 现全部 9348（逐条「参数已正确，跳过」）—— **不用再手工补救**，11-21 那个 commit 真的生效了。
+本次一并把配方值入库。
+
+### 遗留
+- 想确认"活动会不会回来"：隔几天跑一次只读自检（`detail.tasks` 里有没有 `daily_signin`），或等官方公告。
+  **不要因为"今天没签上"就把它改回 true**。
+- 其他遗留同上：误装技能待大哥手点移除、Qoder A/B/C 降噪决策、桌面重复 `TeleAgent.lnk`。
+
+---
+
 ## [2026-11-21 14:05] WorkBuddy(阿拾) —— 修死「换端口不同步启动入口」的老缺陷（两天漂两次的根因）；验证门 363 全绿
 
 **背景**：`_reserve_clean_port` 换端口时**只写配方**、不动启动入口；而 `_repair_launch_entry` 带

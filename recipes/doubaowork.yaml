@@ -47,9 +47,25 @@
 #    用户那个活动页标签页的文案会滞后（仍显示"立即签到"），但**额度是服务端记账**，
 #    以 detail 接口为准。
 # ============================================================
+#  ---- 2026-11-28 活动下线取证（真机只读，判「不可修」的依据）----
+#  · 活动页 https://www.doubao.com/pc/agent-explore 已改版成「邀好友免费领额度」，
+#    页面可点文本里**没有**「立即签到」（只有 立即领 / 去完成 / 立即参与 / 活动规则）；
+#  · detail 接口（campaign_group_code=pc_incentive_task_mvp_v3）的 data.tasks 里
+#    **已经没有 daily_signin**，只剩 c2b_guide / pc_task_complete_work_task_daily /
+#    select_work_fields / pc_task_generate_document_v2 / generate_excel_v2 /
+#    generate_ppt_v2 / create_schedule_v2；data 里新增 fission_campaign / milestones；
+#  · status_js 因此返回 hasIssued=false（找不到 daily_signin）；claim 仍回 710010702；
+#    兜底 `_claim_by_clicking_page` 找不到「立即签到」⇒ 按设计返回 None、保留原结论。
+#    **这条设计本身没错**，别为了"能签上"去点「立即领」「去完成」这类别的活动的按钮。
+#  ⇒ 不是代码缺陷，也不是 11-05 那种"当天开放时刻没到"：是**活动结构变更**。
+#    11-28 全天 8 次 no_action 全部由此而来。
+#  ⇒ 停用以免每天 11 次空转 + QQ 噪音。**活动若回来，把 enabled 改回 true 即可**，
+#    client 段 / 判据 / 兜底按钮全部保留。自检口径：detail.tasks 里是否重新出现
+#    `campaign_code == "daily_signin"`。
 id: doubaowork
 name: 豆包工作（DoubaoWork）每日签到
-enabled: true              # 2026-10-21 真机验证：status / claim / 复核 三段全通
+# 2026-11-28 停用：官方已下线「每日签到领额度」，取证见上方注释段。
+enabled: false
 mode: client
 
 verdict:

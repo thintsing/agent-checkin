@@ -3507,6 +3507,22 @@ class TestBridgeClickFallback(unittest.TestCase):
         self.assertEqual(r.client.get("claim_button_labels"), ["立即签到", "签到"],
                          "兜底按钮必须与实测文案一致（innerText 全等匹配）")
 
+    def test_site_is_disabled_because_the_daily_signin_campaign_is_gone(self):
+        """2026-11-28 官方下线「每日签到领额度」⇒ 停用，避免每天 11 次空转。
+
+        真机只读取证（详见 recipes/doubaowork.yaml 头部注释）：
+          · 活动页变成「邀好友免费领额度」，可点文本里没有「立即签到」；
+          · detail.tasks 里**已无 daily_signin**，只剩做任务/邀请那批；
+          · status_js 因此 hasIssued=false，claim 仍回 710010702。
+        活动若回来：把 `enabled` 改回 true，**并同步删掉这条断言** —— 这是有意的摩擦，
+        免得有人顺手改回 true 又让它每天空转十几次。
+        """
+        r = self._recipe()
+        self.assertFalse(r.enabled, "活动已下线 ⇒ 必须停用；回来时连这条断言一起改")
+        text = (PROJECT_ROOT / "recipes" / "doubaowork.yaml").read_text(encoding="utf-8")
+        for token in ("daily_signin", "2026-11-28", "邀好友", "710010702"):
+            self.assertIn(token, text, f"配方里缺少下线取证关键词 {token!r}")
+
     def _run(self, page_cls, status_data):
         from checkin.drivers import client_claim as cc
         r = self._recipe()
