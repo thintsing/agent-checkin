@@ -133,7 +133,14 @@ client:
   # 并当场重试。用户 2026-10-14 授权"该重启重启，不要摆着"。
   # ⚠ 这是本站点**唯一**会给用户造成可感知打断的路径：重启会关掉他正在用的客户端。
   #   但触发前提很窄（端口绑定失败 = 不重启必然漏签），且签完不关（close_after: false）。
-  restart_on_bind_failure: true
+  #
+  # 🔴 2026-11-29 改为 **false**（与 `restart_when_portless` 同一理由）：
+  #   进程名修正成 `WorkBuddy-app.exe` 之后，`_kill_by_name` 会**真的**杀到宿主进程 ——
+  #   而这个客户端就是 WorkBuddy 自己的桌面端，杀掉等于掐断用户正在进行的对话。
+  #   改名前它其实"杀不到"（旧名匹配不到任何进程）⇒ 这条自愈从写下起就没真正生效过；
+  #   与其留一个"一触发就断线"的隐患，不如明确关掉：绑失败时只报 no_action + 修入口，
+  #   等用户下次正常重启（入口已带端口）自动恢复。
+  restart_on_bind_failure: false
 
   # ---- 端口的三种坏法，各自的自愈手段（2026-10-17 补齐后两种）----
   #   ① 僵尸 socket（LISTENING 记在**已死 PID** 名下）⇒ 自动换端口（写回本文件）。
@@ -216,11 +223,23 @@ client:
     #   改动依据是实测，不是"想让它更容易过"。
     idle_cpu_sec: 4.0
 
-  # electron-builder 的 per-user 安装，路径固定，没有 Qoder 那种 `.qoder-versions\*\` 滚动目录。
+  # 2026-11-29 修正：11-26 升到 5.12.1 后它**改成了版本化布局**（此前的注释写"路径固定、
+  # 没有 Qoder 那种滚动目录"，已过期）。真实结构：
+  #     <安装目录>\WorkBuddy.exe                       ← 544 KB 外层启动器（负责版本切换）
+  #     <安装目录>\versions\5.12.1\WorkBuddy-app.exe   ← 204 MB 真正的 Electron 主程序
+  # 事故链（11-29 实测）：升级把**两处 lnk 的端口参数清空**、主进程也从 `WorkBuddy.exe`
+  # 改名成 `WorkBuddy-app.exe`；而配方按旧名**精确匹配**（PowerShell `-eq`）⇒ 每轮误判
+  # "客户端未运行" ⇒ 反复 spawn 新实例（已有实例在跑，单实例锁把参数丢掉）⇒ 90s 无端口
+  # ×3 ⇒ 熔断，当天漏签（`error | 客户端已启动但 90s 内调试端口未就绪`）。
   exe: '%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe'
-  exe_glob: ''
+  # 优先用内层主程序：外层启动器不处理调试参数（544 KB 二进制里搜不到
+  # `remote-debugging-port` / `WorkBuddy-app` 字样），只能靠它把参数转下去；
+  # 直接拉起内层才能保证 `--remote-debugging-port` 真的生效。
+  # 版本目录会滚动，用 glob + `_version_key` 取最高版本自动跟上。
+  exe_glob: '%LOCALAPPDATA%\Programs\WorkBuddy\versions\*\WorkBuddy-app.exe'
   # 按命令行匹配主进程（会排除 --type=* 渲染/GPU 子进程 与 app-host.cjs 助手）
-  process_match: 'WorkBuddy.exe'
+  # ⚠ 必须用版本化布局后的真实进程名；写回旧名 `WorkBuddy.exe` 就会"看不见客户端"。
+  process_match: 'WorkBuddy-app.exe'
   # VSCode 系客户端启动慢，给足时间（Qoder 是 60s）
   launch_timeout_sec: 90
   target_timeout_sec: 30

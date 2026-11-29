@@ -7,6 +7,50 @@
 
 ---
 
+## [2026-11-29 13:55] WorkBuddy(阿拾) —— 11-26 升级改了进程名与目录布局，全天误判"客户端未运行"；配方已修正；**今天需手动重启一次才能补签**
+
+**现象**：大哥报「检查修复 workbuddy 签到问题」。今天 3 次
+`客户端未运行，启动客户端: ...\WorkBuddy.exe` → `error | 客户端已启动但 90s 内调试端口未就绪`，
+11:42 起熔断（`failures: 3`，`last_done_date` 停在 11-28）。
+
+### 真因（11-26 升到 5.12.1 引入，四条叠在一起）
+| 事实 | 证据 |
+|---|---|
+| 进程改名 + 版本化布局 | 真实进程是 `versions\5.12.1\WorkBuddy-app.exe`（204 MB Electron）；外层 `WorkBuddy.exe` 只是 544 KB 启动器 |
+| 配方按旧名**精确匹配** | `_app_running_script` 用 PowerShell `-eq 'WorkBuddy.exe'` ⇒ 恒 False ⇒ 每轮误判"客户端未运行" |
+| 外层启动器不处理调试参数 | 544 KB 二进制里搜不到 `remote-debugging-port` / `WorkBuddy-app` / `--type=` |
+| lnk 参数被升级清空 | `--app workbuddy` 实测：两处 lnk 改前 `[]` → 已补 `--remote-debugging-port=9336` |
+| 单实例锁丢参数 | 直接 spawn 内层带端口、45s 仍无监听（已有实例 PID 34812 在跑，新参数被丢弃） |
+
+⇒ 误判"未运行" ⇒ 反复 spawn 新实例（参数被单实例锁丢弃）⇒ 90s 超时 ×3 ⇒ 熔断。
+
+### 改动
+| 文件 | 动作 |
+|---|---|
+| `recipes/workbuddy.yaml` | ① `process_match: WorkBuddy.exe → WorkBuddy-app.exe`；② 新增 `exe_glob: %LOCALAPPDATA%\Programs\WorkBuddy\versions\*\WorkBuddy-app.exe`（优先内层，`_version_key` 自动跟版本）；③ `restart_on_bind_failure: true → **false**`（进程名修正后 `_kill_by_name` 会**真杀到宿主**，杀掉=掐断会话）；④ 注释更新（旧注释"路径固定、没有滚动目录"已过期） |
+| `tests/test_core.py` | 新增 `HOST_PROCESS_SITES = {"workbuddy"}` 显式宿主豁免 —— 对称守卫对它是**反向断言**（必须 false，防止有人为"对称"改回 true）；新增 `test_workbuddy_matches_the_versioned_layout_after_the_1126_upgrade` 钉住进程名与 glob |
+
+### 验证
+- 验证门 **Ran 365 tests / OK**（364 + 1）；**故意把 `process_match` 改回 `WorkBuddy.exe` → 新守卫变红**，改回全绿。
+- 启动入口已修复并核对：桌面 + 开始菜单 lnk 均 `--remote-debugging-port=9336`；Run 键 `WorkBuddy.WorkBuddy` 本来就是目标值（不用改）。
+
+### 今天怎么办（这一步要大哥动手，我不能做）
+当前实例（PID 34812）**没有端口**，而调试端口只能在启动时绑定。它是宿主进程，我不能杀。
+⇒ **关掉 WorkBuddy 再重新打开**（图标已带端口）。重开后我可以立刻补签，或等 15:00 / 21:00 触发器。
+
+⚠ 重开时必须**从桌面/开始菜单图标**启动（Run 键也带端口，开机自启同样有效）。
+若重开后仍无端口，说明外层启动器把参数吃了 —— 那就用内层命令直接启动（先完全退出 WorkBuddy）：
+```
+"C:\Users\Thintsing\AppData\Local\Programs\WorkBuddy\versions\5.12.1\WorkBuddy-app.exe" --remote-debugging-port=9336
+```
+
+### 遗留
+- **外层是否透传参数仍未验证**（要重启才能验）：若透传 ⇒ 入口修复即可长期生效；若不透传 ⇒
+  需把 lnk / Run 键指向 `versions\*\WorkBuddy-app.exe`（版本号会滚动，届时再定方案，别写死版本）。
+- 其他遗留：豆包工作活动下线（已停用）、误装技能待手点移除、Qoder A/B/C 降噪、桌面重复 `TeleAgent.lnk`。
+
+---
+
 ## [2026-11-28 12:30] WorkBuddy(阿拾) —— 豆包工作「每日签到」活动已被官方下线（真机取证），配方停用止损；验证门 364 全绿
 
 **现象**：大哥报「豆包工作没有签到成功」。`logs/checkin-2026-11-28.log` 全天 8 次

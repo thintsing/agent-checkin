@@ -29,6 +29,12 @@ SRC = PROJECT_ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+# 宿主进程站点：它们的客户端就是**本 Agent 自己的桌面端** —— 杀掉等于掐断
+# 用户正在进行的对话（还会连带关掉他正在看的窗口）。用户 2026-10-14 的
+# "该重启重启"授权不覆盖"自杀"，所以这些站点必须显式关闭两条重启窄口，
+# 只走"修启动入口 + 等下次正常启动"。见 recipes/workbuddy.yaml 的说明。
+HOST_PROCESS_SITES = {"workbuddy"}
+
 from checkin.__main__ import (                                # noqa: E402
     _retry_grid,
     _fallback_hint,
@@ -814,8 +820,32 @@ class TestConfig(unittest.TestCase):
         clients = [r for r in recipes if r.client]
         self.assertGreaterEqual(len(clients), 3, "至少有 qoder / workbuddy / trae 三站")
         for r in clients:
+            if r.id in HOST_PROCESS_SITES:
+                # 宿主进程（本 Agent 自己的桌面端）：杀掉 = 掐断用户正在进行的对话。
+                # 用户 10-14 的"该重启重启"授权不能覆盖"自杀" ⇒ 必须显式关闭，
+                # 且这里要**反向断言**，防止有人为了"对称"把它改回 true。
+                self.assertIs((r.client or {}).get("restart_on_bind_failure"), False,
+                              f"{r.id}: 宿主站点必须显式关闭 restart_on_bind_failure")
+                self.assertIs((r.client or {}).get("restart_when_portless"), False,
+                              f"{r.id}: 宿主站点必须显式关闭 restart_when_portless")
+                continue
             self.assertIs((r.client or {}).get("restart_on_bind_failure"), True,
                           f"{r.id}: 缺 restart_on_bind_failure，端口绑定失败时会摆着不处理")
+
+    def test_workbuddy_matches_the_versioned_layout_after_the_1126_upgrade(self):
+        """2026-11-26 升 5.12.1 后：主进程改名 `WorkBuddy-app.exe`、搬进 `versions\\*\\`。
+
+        旧配方按 `WorkBuddy.exe` **精确匹配**（PowerShell `-eq`）⇒ 恒 False
+        ⇒ 每轮误判"客户端未运行" ⇒ 白 spawn（被单实例锁丢参数）⇒ 90s 超时 ×3
+        ⇒ 熔断。11-29 全天漏签就是这么来的。
+        """
+        _, recipes = load_config(str(PROJECT_ROOT))
+        r = next(x for x in recipes if x.id == "workbuddy")
+        self.assertEqual(r.client.get("process_match"), "WorkBuddy-app.exe",
+                         "必须匹配版本化布局后的真实进程名")
+        glob_pat = str(r.client.get("exe_glob") or "")
+        self.assertIn("versions", glob_pat, "必须从 versions\\*\\ 里解析内层主程序")
+        self.assertIn("WorkBuddy-app.exe", glob_pat)
 
     def test_busy_probe_is_symmetric_across_client_recipes(self):
         """用户 2026-10-14 要求"重启前先看有没有在执行的任务" ⇒ **所有** client 站点
