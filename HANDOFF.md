@@ -7,6 +7,84 @@
 
 ---
 
+## [2026-11-29 14:20] WorkBuddy(阿拾) —— 豆包工作「活动下线」是**误判**：已恢复启用 + 真机补签 success；并钉死「禁止凭一次快照停用」；验证门 366 全绿
+
+**现象**：大哥报「豆包工作也没成功 很彻底修复」。11-29 日志里 `doubaowork` **一条都没有** ——
+11-28 那次把 `enabled` 改成 false 后，它根本没进调度，今天必然漏签。
+
+### 真机复核（14:09，CDP 9342，全程只读）
+| 项 | 11-28 当时的结论 | 11-29 14:09 实测 |
+|---|---|---|
+| 活动页可点文本 | 无「立即签到」，只有「邀好友免费领额度」 | 有「每日签到 +200 额度 / **立即签到**」 |
+| `detail.tasks` | 「daily_signin 已消失」 | **`daily_signin` 在，`task_status=1`（未签）** |
+| `data` 其他键 | 新增 fission_campaign / milestones，被当成改版证据 | 同样含 `fission_campaign` / `milestones` / `example_cases` / `progress`，**与 daily_signin 并存** |
+| claim | 恒 710010702 ⇒ 判「活动没了」 | 仍是 710010702，但 11-09 已定案：这是**裸 fetch 缺 SDK 的 AgwCommonParam**，与下线无关 |
+
+⇒ 11-28 是**单日/单请求的活动分组快照误判**，不是官方下线。11-28 12:30 那条交接的
+「活动下线 / 不要改回 true」结论**作废**。
+
+### 处置
+| 文件 | 动作 |
+|---|---|
+| `recipes/doubaowork.yaml` | `enabled: false → true`；头部注释改成误判复盘，写明「禁止再因单日 no_action / 页面改版快照停用；真要停用须跨 ≥2 天、两次独立真机复核」；`status_js` 增加 `hasCampaign` / `taskCodes`，让每次复核能自证服务端返回 |
+| `tests/test_core.py` | 删掉 `test_site_is_disabled_because_the_daily_signin_campaign_is_gone`（它把错误结论钉死了）；换成 `test_doubaowork_is_enabled_because_daily_signin_is_back`（**反向断言 enabled is True**）+ `test_status_js_reports_campaign_presence_explicitly`（判据只认 `detail.tasks`，不认页面文本） |
+
+### 真机补签（14:13）
+```
+[doubaowork] 调试端口 9342 已就绪，直接接管
+[doubaowork] bridge 调接口被拒，改点页面按钮「立即签到」兜底
+[doubaowork] => success | 已点击页面「立即签到」并确认到账
+```
+QQ 推送成功；`--status` → `doubaowork client 1 0 已完成`。
+`streak` 39 → **1**：11-28 确实漏签了一天，这是真实代价，**不伪造连续天数**。
+
+### 防复发（这次「彻底」的重点）
+- 故意把 `enabled` 改回 false ⇒ 新守卫 **FAIL**（`AssertionError: False is not true : 活动没下线 ⇒ 必须保持启用`）；改回后 **Ran 366 tests / OK**。
+- 11 个触发器不动，今天 15:00 起自动继续覆盖；配方是运行时加载，**不需要重跑 `--install-task`**。
+- 以后判「活动没了」：唯一真值 = `detail.tasks` 里 `campaign_code == "daily_signin"` 的 `task_status`；
+  页面可点文本只能当辅助，且必须跨日复核。宁可多试几次，也不要停用（停用的代价是直接漏签）。
+- `git -c core.whitespace=cr-at-eol diff --check` 干净（`tests/test_core.py` 本来就是 CRLF，
+  直接跑 `git diff --check` 会把每行 CR 报成 trailing whitespace，属约定差异、不是漂移）。
+
+### 未做
+- **未提交未推送**（本轮 `HANDOFF.md` / 配方 / 测试都是本地改动，等大哥发话）。
+- 其他遗留同上：Qoder A/B/C 降噪、误装技能手点移除、桌面重复 `TeleAgent.lnk`。
+
+---
+
+## [2026-11-29 14:02] WorkBuddy(阿拾) —— 重启后 9336 已恢复，真机补签 `success`；外层启动器透传端口已实证，入口修复可长期生效
+
+**现象**：大哥手动重启 WorkBuddy 后要求「看看端口还在不在」。
+
+### 核验结果
+| 项 | 实测 |
+|---|---|
+| 9336 监听 | `127.0.0.1:9336 LISTENING`，PID 15320 / `WorkBuddy-app` |
+| 主进程命令行 | `...\versions\5.12.1\WorkBuddy-app.exe" "--remote-debugging-port=9336"` |
+| CDP | `/json/version` 200，`WorkBuddy/5.12.1` + Electron 37.10.3 |
+
+⇒ **外层 `WorkBuddy.exe` 启动器确实透传 `--remote-debugging-port`**（从图标重启即带端口），
+上一条遗留的「入口长期方案」闭合：桌面/开始菜单 lnk 已修好即可，**不需要**改成内层 exe 路径，
+也避免了写死滚动版本号。
+
+### 补签过程中的两道闸（都不是缺陷）
+1. `run.lock` 被 13:30 调度实例（PID 50416）占用，它正守 Qoder 端口到预算耗尽（约 14:00）。
+   `--now` 正确拒绝抢跑；等到 14:01:28 锁释放才继续，没有 kill 调度进程。
+2. WorkBuddy 今日早先 3 次失败已触发熔断（`failures: 3`），且熔断计数**不会**因端口恢复自动清零。
+   确认根因已修后，只把该字段置 0（不动 `last_done` / `streak`），再跑
+   `--only-site workbuddy --now`。
+
+结果：`14:01:34 [workbuddy] => success | 已领取（客户端 bridge）`；
+状态库 `streak: 67`、`failures: 0`、`last_done_date: 2026-11-29`；QQ 推送成功。
+
+### 判据提醒
+- 端口「在不在」要三点一起看：监听 + 主进程命令行带参数 + CDP `/json/version` 可达；
+  只看 `Get-NetTCPConnection` 可能被别的进程占位骗到。
+- 用户手动重启后即使端口回来，**当天的熔断和 run.lock 仍会挡住补签**；先排锁、再清计数，
+  不要改配方阈值去绕过。
+
+---
+
 ## [2026-11-29 13:55] WorkBuddy(阿拾) —— 11-26 升级改了进程名与目录布局，全天误判"客户端未运行"；配方已修正；**今天需手动重启一次才能补签**
 
 **现象**：大哥报「检查修复 workbuddy 签到问题」。今天 3 次

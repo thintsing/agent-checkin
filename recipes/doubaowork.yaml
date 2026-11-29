@@ -47,25 +47,27 @@
 #    用户那个活动页标签页的文案会滞后（仍显示"立即签到"），但**额度是服务端记账**，
 #    以 detail 接口为准。
 # ============================================================
-#  ---- 2026-11-28 活动下线取证（真机只读，判「不可修」的依据）----
-#  · 活动页 https://www.doubao.com/pc/agent-explore 已改版成「邀好友免费领额度」，
-#    页面可点文本里**没有**「立即签到」（只有 立即领 / 去完成 / 立即参与 / 活动规则）；
-#  · detail 接口（campaign_group_code=pc_incentive_task_mvp_v3）的 data.tasks 里
-#    **已经没有 daily_signin**，只剩 c2b_guide / pc_task_complete_work_task_daily /
-#    select_work_fields / pc_task_generate_document_v2 / generate_excel_v2 /
-#    generate_ppt_v2 / create_schedule_v2；data 里新增 fission_campaign / milestones；
-#  · status_js 因此返回 hasIssued=false（找不到 daily_signin）；claim 仍回 710010702；
-#    兜底 `_claim_by_clicking_page` 找不到「立即签到」⇒ 按设计返回 None、保留原结论。
-#    **这条设计本身没错**，别为了"能签上"去点「立即领」「去完成」这类别的活动的按钮。
-#  ⇒ 不是代码缺陷，也不是 11-05 那种"当天开放时刻没到"：是**活动结构变更**。
-#    11-28 全天 8 次 no_action 全部由此而来。
-#  ⇒ 停用以免每天 11 次空转 + QQ 噪音。**活动若回来，把 enabled 改回 true 即可**，
-#    client 段 / 判据 / 兜底按钮全部保留。自检口径：detail.tasks 里是否重新出现
-#    `campaign_code == "daily_signin"`。
+#  ---- 2026-11-28 误判复盘 / 2026-11-29 纠正（**活动没下线，别再停用**）----
+#  · 11-28 单次只读取证看到：活动页偏「邀好友免费领额度」、页面可点文本里没有
+#    「立即签到」、detail.tasks 里没有 daily_signin、claim 恒 710010702
+#    ⇒ 当时判成「官方下线」，把本配方 enabled 改成 false。**这是误判。**
+#  · 2026-11-29 14:09 同账号 / 同端点重新只读取证（CDP 开活动页 + 调 detail）：
+#      页面有「每日签到 +200 额度 / 立即签到」，可点文本含 立即签到；
+#      data.tasks 里 **daily_signin 仍在且 task_status=1（未签）**；
+#      data 同时含 fission_campaign / milestones / example_cases / progress
+#      ⇒ 邀好友活动与每日签到**可以并存**，11-28 只是单日/单请求的活动分组快照。
+#  · 710010702 的真因 11-09 已查明：我们裸 fetch 缺 SDK 的 AgwCommonParam /
+#    biz_params，与「活动下线」无关；正道是点页面自己的「立即签到」（下方按钮兜底）。
+#  ⇒ **禁止再因为单日 no_action / 页面改版快照把 enabled 改成 false**：
+#    停用会直接造成漏签（11-29 一整天没进调度就是代价），远大于多试几次的成本
+#    —— 11 个触发器本来就是为覆盖开放时刻漂移而设计的。
+#    判据唯一真值 = detail.tasks 里 campaign_code == "daily_signin" 的 task_status；
+#    真要停用，必须**跨 ≥2 天、两次独立真机复核**都拿不到该任务，并在注释里写明
+#    两次取证的时间与返回，同时给 status_js 加上可复核的 hasCampaign 字段留痕。
 id: doubaowork
 name: 豆包工作（DoubaoWork）每日签到
-# 2026-11-28 停用：官方已下线「每日签到领额度」，取证见上方注释段。
-enabled: false
+# 2026-11-29 恢复启用：11-28 的「活动下线」结论已被同账号真机取证推翻，详见上方复盘。
+enabled: true
 mode: client
 
 verdict:
@@ -193,6 +195,10 @@ client:
           if (c === 0 && (sc === 401 || sc === 403)) c = sc;
           return JSON.stringify({ code: c, data: {
             hasIssued: sign.task_status === 3,
+            // 11-29 复盘新增：把「这个分组里到底有没有 daily_signin」显式带出来。
+            // 11-28 就是只凭页面文本 + 一次快照误判成活动下线；以后复核先看这两个字段。
+            hasCampaign: !!sign.campaign_code,
+            taskCodes: (d.tasks || []).map(t => t && t.campaign_code).filter(Boolean),
             taskStatus: sign.task_status,
             totalPoints: (d.progress || {}).total_amount,
             statusCode: sc

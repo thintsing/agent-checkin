@@ -3522,10 +3522,11 @@ class TestBridgeClickFallback(unittest.TestCase):
     SDK 填（AGW 网关参数）。复刻那些参数 = 伪造设备/会话签名，属红线 ⇒ 不伪造，
     改成让页面自己点。
 
-    守卫盯住三件事：
+    守卫盯住四件事：
       ① 配方真的声明了兜底按钮（否则代码里的分支永远走不到 = 名存实亡）；
       ② 只有**复核到服务端已签**才报 SUCCESS（点完不报错 ≠ 领到了）；
-      ③ 页面没有按钮时返回 None（保留原结论，不劣化成假成功）。
+      ③ 页面没有按钮时返回 None（保留原结论，不劣化成假成功）；
+      ④ 站点保持启用 + status_js 以 detail.tasks 为准（2026-11-29 纠正 11-28 误停用）。
     """
 
     def _recipe(self):
@@ -3537,21 +3538,32 @@ class TestBridgeClickFallback(unittest.TestCase):
         self.assertEqual(r.client.get("claim_button_labels"), ["立即签到", "签到"],
                          "兜底按钮必须与实测文案一致（innerText 全等匹配）")
 
-    def test_site_is_disabled_because_the_daily_signin_campaign_is_gone(self):
-        """2026-11-28 官方下线「每日签到领额度」⇒ 停用，避免每天 11 次空转。
+    def test_doubaowork_is_enabled_because_daily_signin_is_back(self):
+        """2026-11-29 纠正 11-28 的**误停用**（这条守卫刻意反向钉住）。
 
-        真机只读取证（详见 recipes/doubaowork.yaml 头部注释）：
-          · 活动页变成「邀好友免费领额度」，可点文本里没有「立即签到」；
-          · detail.tasks 里**已无 daily_signin**，只剩做任务/邀请那批；
-          · status_js 因此 hasIssued=false，claim 仍回 710010702。
-        活动若回来：把 `enabled` 改回 true，**并同步删掉这条断言** —— 这是有意的摩擦，
-        免得有人顺手改回 true 又让它每天空转十几次。
+        11-28 凭「页面文本没有立即签到 + 一次 detail 快照没有 daily_signin」判成官方
+        下线并 enabled:false ⇒ 11-29 一整天没进调度、真的漏签。11-29 14:09 同账号
+        重新只读取证：页面有「每日签到 +200 额度 / 立即签到」，detail.tasks 里
+        daily_signin 仍在（task_status=1），且 fission_campaign / milestones 与它并存
+        ⇒ 那只是单日/单请求的活动分组快照，不是活动下线。
         """
         r = self._recipe()
-        self.assertFalse(r.enabled, "活动已下线 ⇒ 必须停用；回来时连这条断言一起改")
+        self.assertTrue(r.enabled, "活动没下线 ⇒ 必须保持启用；停用会直接造成漏签")
         text = (PROJECT_ROOT / "recipes" / "doubaowork.yaml").read_text(encoding="utf-8")
-        for token in ("daily_signin", "2026-11-28", "邀好友", "710010702"):
-            self.assertIn(token, text, f"配方里缺少下线取证关键词 {token!r}")
+        # 复盘与「禁止凭一次快照停用」的规矩必须留在配方里，防止有人再顺手改 false
+        for token in ("2026-11-29", "跨 ≥2 天", "两次独立真机复核", "别再停用"):
+            self.assertIn(token, text, f"配方里缺少防误停用判据关键词 {token!r}")
+
+    def test_status_js_reports_campaign_presence_explicitly(self):
+        """判据唯一真值 = detail.tasks 里的 daily_signin，**不是页面文本**。
+
+        11-28 踩的坑就是拿「页面可点文本」当结构结论。status_js 现在必须把
+        hasCampaign / taskCodes 带出来，让每次复核都能自证「服务端返回了什么」。
+        """
+        text = (PROJECT_ROOT / "recipes" / "doubaowork.yaml").read_text(encoding="utf-8")
+        for token in ("campaign_code === 'daily_signin'", "hasCampaign", "taskCodes",
+                      "hasIssued: sign.task_status === 3"):
+            self.assertIn(token, text, f"status_js 缺少结构判据 {token!r}")
 
     def _run(self, page_cls, status_data):
         from checkin.drivers import client_claim as cc
