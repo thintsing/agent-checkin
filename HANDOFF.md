@@ -46,8 +46,9 @@ QQ 推送成功；`--status` → `doubaowork client 1 0 已完成`。
 - `git -c core.whitespace=cr-at-eol diff --check` 干净（`tests/test_core.py` 本来就是 CRLF，
   直接跑 `git diff --check` 会把每行 CR 报成 trailing whitespace，属约定差异、不是漂移）。
 
-### 未做
-- **未提交未推送**（本轮 `HANDOFF.md` / 配方 / 测试都是本地改动，等大哥发话）。
+### 提交
+- **已提交并推送（20:18 补记）**：`a0cdc40`，`HEAD = origin/main`、`ahead/behind = 0/0`、
+  工作树干净（三个文件：`HANDOFF.md` / `recipes/doubaowork.yaml` / `tests/test_core.py`）。
 - 其他遗留同上：Qoder A/B/C 降噪、误装技能手点移除、桌面重复 `TeleAgent.lnk`。
 
 ---
