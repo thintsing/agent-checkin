@@ -65,6 +65,9 @@ client:
   process_match: 'Qoder.exe'
   # 客户端 userData 目录（零打扰预检：读 logs/<session>/main.log 的 claimable）
   data_dir: '%APPDATA%\com.qoder.app.stable'
+  # 资格预检（2026-12-01 新增）：同 CN 版 —— 读到 personal_standard +
+  # isHighestTier=false 就直接报「账号不在活动资格内」，不再点活动页。
+  eligibility_check: true
   launch_timeout_sec: 90
   target_timeout_sec: 25
   # 把活动 Surface 从客户端外壳里调出来的入口（按顺序试；值 = aria 子串 / 文本精确）

@@ -383,8 +383,16 @@ def _qq_message(results: List[CheckinResult],
     head = datetime.now().strftime("%m-%d")
     gap = gap_line(gaps)
     tail = f" ｜另：{gap}" if gap else ""
+    # 配方声明 `client.qq_note` 的站点（如每日抽奖）会把结果文案放进 detail，
+    # 这里原样带进 QQ —— 否则「中了个啥」只有日志里有，手机上只能看到"已签到"。
+    notes = []
+    for r in results:
+        note = str(((r.detail or {}).get("qq_note")) or "").strip()
+        if note and note not in notes:
+            notes.append(note)
+    extra = (" ｜" + "；".join(notes)) if notes else ""
     if not problems:
-        return f"【每日签到 {head}】{_done_line(results)}{tail}"
+        return f"【每日签到 {head}】{_done_line(results)}{extra}{tail}"
     parts = []
     login = [r.site_id for r in problems if r.outcome in _LOGIN_NEEDED]
     broken = [r.site_id for r in problems if r.outcome not in _LOGIN_NEEDED]
@@ -392,7 +400,7 @@ def _qq_message(results: List[CheckinResult],
         parts.append("需登录 " + "、".join(login))
     if broken:
         parts.append("出错 " + "、".join(broken))
-    return f"【签到需处理 {head}】{' · '.join(parts)}{tail}"
+    return f"【签到需处理 {head}】{' · '.join(parts)}{extra}{tail}"
 
 
 def _push_qq(root: Optional[str], text: str) -> None:

@@ -819,15 +819,18 @@ class TestConfig(unittest.TestCase):
         _, recipes = load_config(str(PROJECT_ROOT))
         clients = [r for r in recipes if r.client]
         self.assertGreaterEqual(len(clients), 3, "至少有 qoder / workbuddy / trae 三站")
+        # 不能自行重启的两类：
+        #   ① 宿主进程（杀掉 = 掐断当前会话）；
+        #   ② **同一客户端的次要站点**（如 dumate-lottery）：自愈由主站点 dumate
+        #      负责，两边都重启只会在同一天重复打断用户。
+        no_restart = set(HOST_PROCESS_SITES) | {"dumate-lottery"}
         for r in clients:
-            if r.id in HOST_PROCESS_SITES:
-                # 宿主进程（本 Agent 自己的桌面端）：杀掉 = 掐断用户正在进行的对话。
-                # 用户 10-14 的"该重启重启"授权不能覆盖"自杀" ⇒ 必须显式关闭，
-                # 且这里要**反向断言**，防止有人为了"对称"把它改回 true。
+            if r.id in no_restart:
+                # 必须显式关闭，并**反向断言** —— 防止有人为了"对称"改回 true。
                 self.assertIs((r.client or {}).get("restart_on_bind_failure"), False,
-                              f"{r.id}: 宿主站点必须显式关闭 restart_on_bind_failure")
+                              f"{r.id}: 必须显式关闭 restart_on_bind_failure（不自行重启）")
                 self.assertIs((r.client or {}).get("restart_when_portless"), False,
-                              f"{r.id}: 宿主站点必须显式关闭 restart_when_portless")
+                              f"{r.id}: 必须显式关闭 restart_when_portless（不自行重启）")
                 continue
             self.assertIs((r.client or {}).get("restart_on_bind_failure"), True,
                           f"{r.id}: 缺 restart_on_bind_failure，端口绑定失败时会摆着不处理")
@@ -859,6 +862,10 @@ class TestConfig(unittest.TestCase):
         clients = [r for r in recipes if r.client]
         self.assertGreaterEqual(len(clients), 3, "至少有 qoder / workbuddy / trae 三站")
         for r in clients:
+            if r.id == "dumate-lottery":
+                # 它显式不自行重启（同客户端的自愈归 dumate），忙闲判据用不上；
+                # 强行配一份只会让"它有重启能力"这件事在代码里显得模糊。
+                continue
             probe = (r.client or {}).get("busy_probe") or {}
             self.assertTrue(str(probe.get("busy_js") or "").strip(),
                             f"{r.id}: 缺 busy_probe.busy_js ⇒ 无法判断忙闲 ⇒ 该站点将永远不自动重启")
@@ -873,10 +880,20 @@ class TestConfig(unittest.TestCase):
         以各自配方的 `client.debug_port` 为准。
         """
         _, recipes = load_config(str(PROJECT_ROOT))
-        ports = [r.client["debug_port"] for r in recipes if r.client and r.client.get("debug_port")]
-        self.assertEqual(len(ports), len(set(ports)), f"调试端口重复: {ports}")
-        for p in ports:
+        # 端口互斥的粒度是**客户端进程**，不是配方：
+        # dumate 与 dumate-lottery 是同一个 DuMate.exe，必然共用 9341；
+        # 两个**不同**进程若共用一个端口，才是后启动者静默绑不上。
+        by_port = {}
+        for r in recipes:
+            c = r.client or {}
+            p = c.get("debug_port")
+            if not p:
+                continue
             self.assertTrue(1024 < int(p) < 65536, f"端口号越界: {p}")
+            by_port.setdefault(int(p), set()).add(str(c.get("process_match") or r.id))
+        for p, procs in by_port.items():
+            self.assertEqual(len(procs), 1,
+                             f"端口 {p} 被不同客户端共用: {sorted(procs)}")
 
     def test_doubaowork_declares_its_defer_code(self):
         """豆包工作的 710010702 必须登记为 `defer_codes`（= 时间没到，不是故障）。
@@ -931,6 +948,18 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(any(w in js for w in ("Working", "Generating", "Running")),
                         "国际版忙闲判据必须带英文词，否则永远判空闲")
         self.assertIn("执行中", js, "中文词要保留：客户端偶尔也会输出中文状态")
+
+    def test_qoder_both_regions_declare_eligibility_check(self):
+        """2026-12-01：账号 personal_standard / isHighestTier:false 被排除。
+
+        两站都必须显式开启资格预检 —— 否则又会走回"点一圈菜单、再报界面改版"
+        的老路，把外部资格问题伪装成代码缺陷（11-19 起已经误导了 12 天）。
+        """
+        _, recipes = load_config(str(PROJECT_ROOT))
+        for sid in ("qoder", "qoder-intl"):
+            r = next(x for x in recipes if x.id == sid)
+            self.assertIs(r.client.get("eligibility_check"), True,
+                          f"{sid} 缺少 eligibility_check，资格预检不会生效")
 
 
 # ----------------------------------------------------------------------
@@ -1058,6 +1087,39 @@ class TestClientDriverLogic(unittest.TestCase):
         self.assertIsNotNone(st, "空会话把唯一带状态的会话挤出了扫描窗口")
         self.assertFalse(st["claimable"])
         self.assertEqual(st["at"], "2026-09-25 12:52:12", "UTC 04:52 应换算成 CST 12:52")
+
+    def test_eligibility_log_detects_excluded_free_tier(self):
+        """Qoder 2026-11-19 起 `personal_standard` / `isHighestTier:false` 被排除。
+
+        客户端每 5 分钟写一次 `[Auth] Account plan request completed`；读到明确低档位
+        就不要再开活动页瞎点（那不是界面改版），直接报"账号无资格"。
+        """
+        from datetime import timezone
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess = os.path.join(tmp.name, "logs", "20261201-120000.000-1-aaa")
+        os.makedirs(sess)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        with open(os.path.join(sess, "main.log"), "w", encoding="utf-8") as f:
+            f.write(f'[{ts}] [INFO] [main] [Auth] Account plan request completed '
+                    '{"operation":"account.getUserPlan","status":200,'
+                    '"userType":"personal_standard","isHighestTier":false}\n')
+
+        elig = self.d._eligibility_from_log({"data_dir": tmp.name}, "00:00")
+        self.assertIsNotNone(elig)
+        self.assertEqual(elig["user_type"], "personal_standard")
+        self.assertFalse(elig["is_highest_tier"])
+        self.assertTrue(elig["fresh"], "刚写入的档位必须算本窗口内")
+        self.assertTrue(self.d._ineligible(elig))
+
+    def test_upgraded_account_is_not_treated_as_ineligible(self):
+        """账号一升级就必须放行 —— 预检不能把站点写死成"永远不签"。"""
+        self.assertFalse(self.d._ineligible(
+            {"user_type": "personal_pro", "is_highest_tier": True, "fresh": True}))
+        self.assertFalse(self.d._ineligible(
+            {"user_type": "personal_standard", "is_highest_tier": True, "fresh": True}))
+        self.assertFalse(self.d._ineligible(
+            {"user_type": "personal_standard", "is_highest_tier": False, "fresh": False}))
 
     # ------------------------------------------ 单文件日志形态（WorkBuddy）
 
@@ -2339,6 +2401,20 @@ class TestNotify(unittest.TestCase):
         self.assertTrue(self.toast.called, "应当发出一条通知")
         return self.toast.call_args[0][:2]          # (title, body)
 
+    def test_qq_note_carries_lottery_prize(self):
+        """抽奖结果必须进 QQ 正文，不能只躺在日志里。
+
+        配方声明 `client.qq_note: true` 时，驱动把 `message` 放进
+        `detail.qq_note`；`_qq_message` 负责把它拼到「已签到 …」后面。
+        """
+        from checkin.core.notify import _qq_message
+        r = CheckinResult("dumate-lottery", Outcome.SUCCESS,
+                          "今日已抽奖：搭子Pro月卡",
+                          detail={"qq_note": "今日已抽奖：搭子Pro月卡"})
+        text = _qq_message([r], [], None)
+        self.assertIn("dumate-lottery", text)
+        self.assertIn("今日已抽奖：搭子Pro月卡", text)
+
     def test_same_conclusion_is_not_notified_twice_a_day(self):
         """同日同内容只发一次（2026-11-08：重试网格让一天跑十几次）。
 
@@ -3161,6 +3237,37 @@ class TestClientBridge(unittest.TestCase):
         self.assertEqual(res.outcome, Outcome.ALREADY)
         self.assertEqual(calls, ["S()"], "已签时只该读 status，不得触碰 claim")
 
+    def test_status_message_and_qq_note_are_carried(self):
+        """status 的 data.message 要能当人话结果（抽奖奖品），并可进 QQ。
+
+        2026-12-07 新增：DuMate 抽奖的奖品名来自 status 的 my_prizes；
+        `client.qq_note: true` 时把它放进 detail.qq_note，供 notify 拼进推送。
+        """
+        from checkin.core.models import Outcome
+        calls, _ = self._patch(lambda e: {"code": 0, "data": {
+            "today_checked_in": True, "message": "今日已抽奖：搭子Pro月卡"}})
+        r = self._recipe(qq_note=True)
+        res = self._driver()._claim_via_bridge(r, r.client, 1, "m", r.client["bridge"])
+        self.assertEqual(res.outcome, Outcome.ALREADY)
+        self.assertEqual(res.message, "今日已抽奖：搭子Pro月卡")
+        self.assertEqual(res.detail.get("qq_note"), "今日已抽奖：搭子Pro月卡")
+        self.assertEqual(calls, ["S()"], "已抽过时只该读 status")
+
+    def test_success_message_can_come_from_the_post_claim_status(self):
+        """claim 成功后，用复核 status 的 message 说出「抽到了什么」。"""
+        from checkin.core.models import Outcome
+        seq = [{"code": 0, "data": {"today_checked_in": False}},
+               {"code": 0, "data": {"claimed": True}},
+               {"code": 0, "data": {"today_checked_in": True,
+                                    "message": "今日已抽奖：1000积分"}}]
+        it = iter(seq)
+        self._patch(lambda e: next(it))
+        r = self._recipe(qq_note=True)
+        res = self._driver()._claim_via_bridge(r, r.client, 1, "m", r.client["bridge"])
+        self.assertEqual(res.outcome, Outcome.SUCCESS)
+        self.assertEqual(res.message, "今日已抽奖：1000积分")
+        self.assertEqual(res.detail.get("qq_note"), "今日已抽奖：1000积分")
+
     def test_success_needs_confirmation(self):
         """claim 报成功、但复核 status 仍显示未签 ⇒ 降级为 no_action。
 
@@ -3602,6 +3709,32 @@ class TestBridgeClickFallback(unittest.TestCase):
         self.assertEqual(res.outcome, Outcome.NO_ACTION)
         self.assertIn("未确认", res.message)
 
+    def test_click_rejection_carries_the_pages_own_code(self):
+        """页面自己回 710010702 时，失败原因必须写进消息与 detail。
+
+        2026-11-30 真机：按钮点了、页面也弹「签到失败，请稍后重试」，但旧实现只报
+        「复核未确认」，把「每日闸门没开」误看成驱动缺陷。现在要把页面自己 XHR 的
+        code/message 原样带出来 —— 只观察，不参与成功判定。
+        """
+        class Page:
+            def __init__(self, url): pass
+            def wake(self): pass
+            def evaluate(self, js, await_promise=True):
+                if "JSON.stringify(window.__checkinClickLog" in js:
+                    return json.dumps([{"kind": "xhr", "http": 200,
+                                        "code": 710010702, "message": "system error"}])
+                return "dispatched"
+            def close(self): pass
+
+        res = self._run(Page, {"hasIssued": False})
+        self.assertIsNotNone(res)
+        self.assertEqual(res.outcome, Outcome.NO_ACTION)
+        self.assertIn("710010702", res.message)
+        self.assertIn("暂未开放", res.message)
+        self.assertEqual(res.detail.get("server_code"), 710010702)
+        self.assertEqual(res.detail.get("server_message"), "system error")
+        self.assertTrue(res.detail.get("deferred"))
+
     def test_no_button_keeps_original_result(self):
         class Page:
             def __init__(self, url): pass
@@ -3610,6 +3743,47 @@ class TestBridgeClickFallback(unittest.TestCase):
             def close(self): pass
 
         self.assertIsNone(self._run(Page, {"hasIssued": True}))
+
+
+class TestOpenTargetStability(unittest.TestCase):
+    """2026-11-30 真机：豆包工作的活动页 target 会在创建后的 settle 期被换掉。
+
+    旧实现只在创建后查一次 `/json` 就返回，正好把死 target 交给上层；
+    上层连接时收到 `500 No such target id`，记成 error，三次就熔断 ——
+    后面 11:30 / 12:00 / ... 的补领机会全被掐掉。
+    """
+
+    def test_recreates_when_target_disappears_during_settle(self):
+        from checkin.browser import cdp
+        created = iter(["T1", "T2"])
+
+        class FakeWS:
+            def __init__(self, tid): self.tid = tid
+            def send(self, raw): pass
+            def recv(self): return json.dumps({"id": 1, "result": {"targetId": self.tid}})
+            def close(self): pass
+
+        def fake_connect(url, **kw):
+            return FakeWS(next(created))
+
+        targets = [
+            [{"id": "T1", "webSocketDebuggerUrl": "ws://T1"}],   # 创建后出现
+            [],                                                  # settle 后已消失
+            [{"id": "T2", "webSocketDebuggerUrl": "ws://T2"}],   # 重开出现
+            [{"id": "T2", "webSocketDebuggerUrl": "ws://T2"}],   # settle 后仍活
+        ]
+
+        def fake_targets(port):
+            return targets.pop(0) if targets else [{"id": "T2", "webSocketDebuggerUrl": "ws://T2"}]
+
+        with mock.patch.object(cdp, "_browser_ws", return_value="ws://browser"), \
+                mock.patch.object(cdp.websocket, "create_connection", side_effect=fake_connect), \
+                mock.patch.object(cdp, "list_targets", side_effect=fake_targets), \
+                mock.patch.object(cdp.time, "sleep", lambda *_: None):
+            got = cdp.open_target(1, "https://example.invalid/p", wait_sec=5)
+
+        self.assertIsNotNone(got, "第一次 target 死了必须重开，不能把死 target 交出去")
+        self.assertEqual(got["id"], "T2")
 
 
 class TestClientStaleSnapshot(unittest.TestCase):

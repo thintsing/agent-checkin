@@ -1,0 +1,177 @@
+# ============================================================
+#  站点配方 · DuMate（百度搭子）每日抽奖 —— 「好运充能站」
+#  形态：client —— 和 dumate 签到共用同一个客户端 / 调试端口 9341，
+#        但**独立成一个站点**：签到与抽奖的幂等、失败、通知互不牵连。
+#
+#  ---- 2026-12-07 真机取证（只读 + 一次 0 次抽奖的写请求）----
+#  前端包：app.asar/frontend/static/js/index.45bc9b92.js
+#    const eR = "api/dumate/activity";
+#    GET  `${eR}/growth-plan/draw/status`   → 剩余次数 / 奖品池 / 我的奖品
+#    POST `${eR}/growth-plan/draw`          → 抽一次（header X-Bce-Request-Id: uuid）
+#    POST `${eR}/growth-plan/prize/claim`   → 实物奖填手机号（本配方不自动做）
+#  走客户端自己的桥 `window.electronAPI.bceConsoleRequest`
+#  （与签到同一条路：不伪造 token / 不复刻设备身份 / 不自己拼风控签名）。
+#
+#  真机 status 响应（2026-12-07 11:23）：
+#    result.remaining_draws = 0
+#    result.my_prizes = [{draw_record_id, prize_name:"搭子Pro月卡",
+#                         prize_type:"MEMBERSHIP", prize_value:59,
+#                         status:"SUCCESS", draw_time:"2026-12-07T03:08:19Z"}, ...]
+#  真机 draw（剩余 0 时）：
+#    {"code":410112,"message":"抽奖次数不足","success":false,"result":null}
+#    ⇒ 说明写接口只靠 uuid 就能打通，不需要额外复刻 riskContext；
+#      410112 是"没次数"，不是故障。
+#
+#  ---- 判据 / 幂等 ----
+#  · 今日已抽 = `my_prizes` 里存在 draw_time 为**本地今天**的记录（CST）。
+#    不能只看 remaining_draws：任务奖励的次数会累计，>0 不代表今天没抽。
+#  · 每天只抽 **1 次**（用户口径"天天抽"）。剩余次数留着手动/以后扩展，
+#    避免 11 个触发器把攒下的次数一天内全烧光。
+#  · claim 成功后 status 可能还没刷出 my_prizes ⇒ claim_js 在页面里写
+#    `window.__ck_last_draw` 缓存，status_js 合并它，防止复核误降级。
+#
+#  ---- 奖品与通知 ----
+#  · PHYSICAL（实物奖）不会自动到账，需要到活动页填手机号；消息里会明确提示。
+#  · 其余 POINTS / MEMBERSHIP / SURPRISE 由服务端自动发放。
+#  · `qq_note: true` ⇒ 驱动的 CheckinResult.detail.qq_note 带上奖品文案，
+#    notify._qq_message 会把它拼进 QQ 推送正文（"今日已抽奖：xxx"）。
+# ============================================================
+id: dumate-lottery
+name: DuMate（百度搭子）每日抽奖
+enabled: true
+mode: client
+
+verdict:
+  transport: body_code
+  rules:
+    - { code: 0,   result: success }
+    - { code: 401, result: need_login }
+    - { code: 403, result: need_login }
+  # 410112 = 抽奖次数不足：不是故障，按 no_action 留待后续触发重试
+  # （今天次数还没发下来时会出现；拿到次数后同一天还能补抽）。
+  unknown_result: no_action
+  # status_js 产出：今天是否已经抽过（my_prizes 里有今天的记录）
+  checked_in_flag: drawnToday
+
+client:
+  exe: '%LOCALAPPDATA%\Programs\DuMate\DuMate.exe'
+  exe_glob: ''
+  # 与 dumate 签到共用同一个客户端；签到站点通常先跑，这里只接管已有端口。
+  debug_port: 9341
+  process_match: 'DuMate.exe'
+  target_match: 'app.asar/frontend/index.html'
+  main_target_match: 'app.asar/frontend/index.html'
+  launch_timeout_sec: 90
+  target_timeout_sec: 30
+
+  # 不做"端口坏了就重启"：同一天签到站点已经负责自愈，抽奖站点再重启一次
+  # 只会重复打断用户。端口不在就守候一小会儿，等签到那边拉起来。
+  wait_port_sec: 120
+  restart_on_bind_failure: false
+  restart_when_portless: false
+  repair_launch_entry: true
+
+  # 绝不关用户的客户端（里面还跑着 opencode / router 等后台服务）。
+  close_after: false
+  # 不刷新界面：这是用户正在用的对话窗口，闪一下不值得。
+  refresh_ui_after_claim: false
+  # 把结果文案带进 QQ 推送正文。
+  qq_note: true
+
+  bridge:
+    status_js: |
+      (async () => {
+        const r = await window.electronAPI.bceConsoleRequest(
+          { path: '/api/dumate/activity/growth-plan/draw/status', method: 'GET' });
+        const sc = r && r.statusCode;
+        const w = (r && r.data) || {};
+        let c = (typeof w.code === 'number') ? w.code : (sc === 200 ? 0 : -1);
+        if (c === 0 && (sc === 401 || sc === 403)) c = sc;
+        const d = w.result || {};
+        const day = (t) => {
+          const x = new Date(t);
+          if (isNaN(x.getTime())) return '';
+          const p = (n) => String(n).padStart(2, '0');
+          return x.getFullYear() + '-' + p(x.getMonth() + 1) + '-' + p(x.getDate());
+        };
+        const today = day(new Date());
+        const records = Array.isArray(d.my_prizes) ? d.my_prizes : [];
+        let latest = null;
+        for (const x of records) {
+          if (x && x.draw_time && day(x.draw_time) === today) { latest = x; break; }
+        }
+        // claim 刚成功、status 还没刷出 my_prizes 时，用页面内缓存兜一下
+        const cached = window.__ck_last_draw;
+        if (!latest && cached && cached.date === today) latest = cached;
+        const remaining = Number(d.remaining_draws || 0);
+        let message = '';
+        if (latest) {
+          message = '今日已抽奖：' + (latest.prize_name || '未知奖品');
+          if (latest.prize_type === 'PHYSICAL')
+            message += '（实物奖：请到活动页填写手机号领取）';
+        }
+        else if (remaining <= 0) message = '今日抽奖次数为 0';
+        else message = '可抽奖 ' + remaining + ' 次';
+        return JSON.stringify({ code: c, data: {
+          drawnToday: !!latest,
+          remainingDraws: remaining,
+          prizeName: latest ? (latest.prize_name || '') : '',
+          prizeType: latest ? (latest.prize_type || '') : '',
+          prizeValue: latest ? latest.prize_value : null,
+          message: message,
+          statusCode: sc
+        }});
+      })()
+    claim_js: |
+      (async () => {
+        const uuid = (crypto.randomUUID
+          ? crypto.randomUUID()
+          : String(Date.now()) + Math.random().toString(16).slice(2));
+        const r = await window.electronAPI.bceConsoleRequest({
+          path: '/api/dumate/activity/growth-plan/draw',
+          method: 'POST',
+          body: { 'x-bce-request-id': uuid },
+          headers: { 'X-Bce-Request-Id': uuid }
+        });
+        const sc = r && r.statusCode;
+        const w = (r && r.data) || {};
+        let c = (typeof w.code === 'number') ? w.code : (sc === 200 ? 0 : -1);
+        if (c === 0 && (sc === 401 || sc === 403)) c = sc;
+        const d = w.result || {};
+        const name = d.prize_name || '';
+        const type = d.prize_type || '';
+        let msg = '';
+        if (c === 0) {
+          msg = name ? ('抽奖完成：' + name) : '抽奖完成';
+          if (type === 'PHYSICAL') msg += '（实物奖：请到活动页填写手机号领取）';
+          const x = new Date();
+          const p = (n) => String(n).padStart(2, '0');
+          window.__ck_last_draw = {
+            draw_time: x.toISOString(),
+            date: x.getFullYear() + '-' + p(x.getMonth() + 1) + '-' + p(x.getDate()),
+            prize_name: name, prize_type: type, prize_value: d.prize_value
+          };
+        } else {
+          msg = w.message || w.msg || '';
+        }
+        return JSON.stringify({ code: c, data: {
+          claimed: c === 0,
+          drawRecordId: d.draw_record_id || '',
+          prizeName: name,
+          prizeType: type,
+          prizeValue: d.prize_value,
+          remainingDraws: d.remaining_draws,
+          message: msg,
+          statusCode: sc
+        }});
+      })()
+
+reminder:
+  not_before: '00:00'
+  toast_title: 'DuMate 每日抽奖提醒'
+  toast_body: '打开 DuMate（百度搭子）→ 活动页「好运充能站」手动抽奖；每日 1 次，次日清零。'
+  note: '每日登录赠送 1 次抽奖；抽奖入口与签到同在 DuMate 活动界面（好运充能站）。'
+
+schedule_hint:
+  timezone: Asia/Shanghai
+  refresh_hour_utc8: 0

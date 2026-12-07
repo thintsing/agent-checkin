@@ -51,7 +51,7 @@ def _status(cfg, recipes, as_json: bool) -> int:
     print("═" * 62)
     print(f"\n  状态库：{cfg.state_path}")
     print(f"  日志：{cfg.log_dir}\n")
-    print(f"  {'站点':<14}{'模式':<9}{'连续':<7}{'今日失败':<10}今日")
+    print(f"  {'站点':<16}{'模式':<9}{'连续':<7}{'今日失败':<10}今日")
     print("  " + "-" * 58)
     for recipe in recipes:
         streak = store.streak(recipe.id)
@@ -62,7 +62,7 @@ def _status(cfg, recipes, as_json: bool) -> int:
             done = "已提醒"          # 手动站点：只说明"提醒发过了"，不代表已领到
         else:
             done = "-"
-        print(f"  {recipe.id:<14}{recipe.mode:<9}{streak:<7}{fails:<10}{done}")
+        print(f"  {recipe.id:<16}{recipe.mode:<9}{streak:<7}{fails:<10}{done}")
     if any(r.mode == "manual" for r in recipes):
         print("\n  注：「已提醒」= 今天已发过提醒（manual 站点没有服务端证据，不计入连续天数）")
     if as_json:

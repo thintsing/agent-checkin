@@ -212,57 +212,79 @@ def open_target(port: int, url: str, wait_sec: float = 8.0,
     wsurl = _browser_ws(port)
     if not wsurl:
         return None
-    tid = ""
-    try:
-        ws = websocket.create_connection(wsurl, timeout=20, suppress_origin=True)
-    except Exception as e:
-        log.debug("连 browser ws 失败：%s", e)
-        return None
-    try:
-        ws.send(json.dumps({"id": 1, "method": "Target.createTarget",
-                            "params": {"url": url}}))
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            msg = json.loads(ws.recv())
-            if msg.get("id") == 1:
-                tid = str((msg.get("result") or {}).get("targetId") or "")
-                if not tid:
-                    log.debug("Target.createTarget 失败：%s", msg.get("error"))
-                break
-    except Exception as e:
-        log.debug("Target.createTarget 异常：%s", e)
-        return None
-    finally:
+
+    def _create_once() -> str:
+        """发一次 `Target.createTarget`，返回 targetId（失败返回空串）。"""
+        tid = ""
         try:
-            ws.close()
-        except Exception:
-            pass
-    if not tid:
-        return None
-    # 等它出现在 /json 里，然后**再让页面安静一会儿**。
-    # 这里刻意**不**自己开一条 CDP 连接去探 `document.readyState`：试过，探测连接关闭后
-    # 正式连接会立刻被掐（`WinError 10053`），三次重试全废。宁可多等 3 秒。
-    # 刚 createTarget 出来的页面还在导航，此刻 evaluate 进去的表达式可能连执行上下文
-    # 都没建好 —— 表现是"kick 发出去了、槽位永远等不到"，直到 bridge 超时
-    # （2026-10-21 实测第一次白等 25s，第二次才成）。
-    tgt = None
-    deadline = time.time() + wait_sec
-    while time.time() < deadline:
+            ws = websocket.create_connection(wsurl, timeout=20, suppress_origin=True)
+        except Exception as e:
+            log.debug("连 browser ws 失败：%s", e)
+            return ""
         try:
-            for t in list_targets(port):
-                if t.get("id") == tid and t.get("webSocketDebuggerUrl"):
-                    tgt = t
+            ws.send(json.dumps({"id": 1, "method": "Target.createTarget",
+                                "params": {"url": url}}))
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                msg = json.loads(ws.recv())
+                if msg.get("id") == 1:
+                    tid = str((msg.get("result") or {}).get("targetId") or "")
+                    if not tid:
+                        log.debug("Target.createTarget 失败：%s", msg.get("error"))
                     break
+        except Exception as e:
+            log.debug("Target.createTarget 异常：%s", e)
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        return tid
+
+    # 为什么要重试（2026-11-30 实测）：豆包工作有时会在页面刚建好、还没被认领的
+    # 3 秒 settle 期里把它换掉/关掉。`Target.createTarget` 明明返回了 id，等到正式
+    # 连接时却回 `500 No such target id` —— 这不是"活动页打不开"，而是**目标被换人**。
+    # 原实现只在创建后查一次 /json 就直接返回，正好把死 target 交给上层；
+    # 上层把它记成 error，三次就熔断，后面 11:30/12:00 的补领机会全被掐掉。
+    # ⇒ 创建成功后再做一次存活复查；死了就重开一次，仍死才认输。
+    for attempt in range(2):
+        tid = _create_once()
+        if not tid:
+            continue
+        # 等它出现在 /json 里，然后**再让页面安静一会儿**。
+        # 这里刻意**不**自己开一条 CDP 连接去探 `document.readyState`：试过，探测连接关闭后
+        # 正式连接会立刻被掐（`WinError 10053`），三次重试全废。宁可多等 3 秒。
+        # 刚 createTarget 出来的页面还在导航，此刻 evaluate 进去的表达式可能连执行上下文
+        # 都没建好 —— 表现是"kick 发出去了、槽位永远等不到"，直到 bridge 超时
+        # （2026-10-21 实测第一次白等 25s，第二次才成）。
+        tgt = None
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            try:
+                for t in list_targets(port):
+                    if t.get("id") == tid and t.get("webSocketDebuggerUrl"):
+                        tgt = t
+                        break
+            except Exception:
+                pass
+            if tgt is not None:
+                break
+            time.sleep(poll)
+        if tgt is None:
+            log.debug("新建的 target %s 在 %.1fs 内没有出现", tid, wait_sec)
+            continue
+        time.sleep(3.0)
+        # settle 之后再确认一次它还活着 —— 只信创建那一刻的 /json 是不够的。
+        try:
+            alive = [t for t in list_targets(port) if t.get("id") == tid]
         except Exception:
-            pass
-        if tgt is not None:
-            break
-        time.sleep(poll)
-    if tgt is None:
-        log.debug("新建的 target %s 在 %.1fs 内没有出现", tid, wait_sec)
-        return None
-    time.sleep(3.0)
-    return tgt
+            alive = []
+        if alive and alive[0].get("webSocketDebuggerUrl"):
+            if attempt:
+                log.info("活动页 target 第一次被换掉，重开后已就绪（%s）", tid)
+            return alive[0]
+        log.warning("新建的活动页 target %s 在 settle 期消失，重开一次", tid)
+    return None
 
 
 def close_target(port: int, target_id: str) -> bool:

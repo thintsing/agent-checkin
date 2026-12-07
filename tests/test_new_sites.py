@@ -209,6 +209,50 @@ class TestUiaDriverMatching(unittest.TestCase):
         self.assertIsNone(ctrl)
 
 
+    def test_menu_open_is_detected_by_recipe_marker(self):
+        """账户菜单是 toggle：已经开着时不能再点入口，否则会把它关掉。
+
+        2026-12-01 真机：10:37–13:43 连续 no_action，14:05 才读到「今日已领」。
+        """
+        drv = self._driver()
+        u = {"menu_entry_text": "积分福利社"}
+        open_win = self._FakeCtrl("w", [self._FakeCtrl("积分福利社"),
+                                        self._FakeCtrl("今日已领")])
+        self.assertTrue(drv._menu_is_open(open_win, u, 32))
+        closed_win = self._FakeCtrl("w", [self._FakeCtrl("新建任务")])
+        self.assertFalse(drv._menu_is_open(closed_win, u, 32))
+
+    def test_wait_claim_polls_until_the_button_renders(self):
+        """菜单内容是异步渲染的：前两次读不到，第三次才出现，必须继续等。"""
+        from unittest import mock
+        from checkin.drivers import uia_client as uia
+
+        drv = self._driver()
+        state = {"n": 0}
+        outer = self
+
+        class Win:
+            Name = "w"
+            ControlTypeName = "WindowControl"
+
+            def GetChildren(self):
+                state["n"] += 1
+                if state["n"] >= 2:
+                    return [outer._FakeCtrl("立即领取")]
+                return []
+
+        clock = iter(range(100))
+        with mock.patch.object(uia.time, "sleep", lambda *_: None), \
+                mock.patch.object(uia.time, "monotonic", side_effect=lambda: next(clock)):
+            name, _ = drv._wait_claim(
+                Win(),
+                {"claim_button_names": ["立即领取", "今日已领"],
+                 "claimable_name": "立即领取", "claimed_name": "今日已领"},
+                32, 2.0)
+        self.assertEqual(name, "立即领取")
+        self.assertGreaterEqual(state["n"], 2)
+
+
 class TestUiaLaunchGuard(unittest.TestCase):
     """窗口不在时要能自己唤起主窗口 —— 但 **probe 绝不许启动客户端**。
 
@@ -274,3 +318,49 @@ class TestShortcutPortIsSingleSourceOfTruth(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDumateLotteryRecipe(unittest.TestCase):
+    """DuMate「好运充能站」每日抽奖（2026-12-07 接入）。
+
+    抽奖与签到共用同一个客户端，但**独立成站点**：签到已手动完成时，抽奖仍要跑；
+    抽奖失败也不能把签到的 success 弄丢。这里钉死三件事：
+      · 走客户端自己的 bceConsoleRequest，不裸 fetch / 不伪造风控参数；
+      · 判据是 my_prizes 里有没有今天的记录，不是 remaining_draws > 0
+        （任务奖励会累计，>0 不代表今天没抽）；
+      · 奖品文案要进 QQ（qq_note）。
+    """
+
+    def setUp(self):
+        self.r = _recipe("dumate-lottery")
+
+    def test_enabled_client_on_the_shared_dumate_port(self):
+        self.assertTrue(self.r.enabled)
+        self.assertEqual(self.r.mode, "client")
+        self.assertEqual(self.r.client.get("debug_port"), 9341)
+        self.assertEqual(self.r.client.get("target_match"),
+                         "app.asar/frontend/index.html")
+        self.assertIs(self.r.client.get("close_after"), False,
+                      "绝不能关用户正在用的 DuMate")
+
+    def test_uses_the_clients_own_request_bridge(self):
+        bridge = self.r.client.get("bridge") or {}
+        status = str(bridge.get("status_js") or "")
+        claim = str(bridge.get("claim_js") or "")
+        self.assertIn("bceConsoleRequest", status)
+        self.assertIn("growth-plan/draw/status", status)
+        self.assertIn("growth-plan/draw", claim)
+        self.assertIn("X-Bce-Request-Id", claim)
+        self.assertIn("crypto.randomUUID", claim)
+        # 实物奖需要填手机号，绝不能"自动 claim"（会把用户手机号写坏/留空）
+        self.assertNotIn("prize/claim", claim)
+
+    def test_idempotency_is_based_on_todays_prize_not_remaining_draws(self):
+        self.assertEqual(self.r.verdict.checked_in_flag, "drawnToday")
+        text = _recipe_text("dumate-lottery.yaml")
+        for token in ("my_prizes", "draw_time", "remaining_draws", "drawnToday"):
+            self.assertIn(token, text, f"抽奖判据缺少关键词 {token!r}")
+
+    def test_prize_is_carried_into_qq_notification(self):
+        self.assertIs(self.r.client.get("qq_note"), True)
+        self.assertIn("qq_note", _recipe_text("dumate-lottery.yaml"))

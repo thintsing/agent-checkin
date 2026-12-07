@@ -465,3 +465,38 @@ bridge 直连被拒时，改点页面自己的按钮，再读 status 复核（�
    `test_qoder_intl_recipe_uses_english_ui_labels` 钉住了这条。
 2. **忙闲判据必须双语**：只留中文 `执行中/运行中/...`，在国际版上一字不中 ⇒ 永远判空闲 ⇒
    授权过的重启会在用户正跑任务时动手（正是 2026-10-17「名存实亡」那一类）。
+
+---
+
+## DuMate 每日抽奖（2026-12-07 接入）
+
+**需求**：DuMate（百度搭子）的「好运充能站」每天可抽 1 次，和签到在同一个客户端/活动界面；
+抽完要把中奖结果推 QQ。
+
+**决策：独立成站点 `dumate-lottery`，不塞进 `dumate` 的 bridge。**
+- 签到与抽奖的幂等条件不同：签到看 `hasIssued`，抽奖看 `my_prizes` 里有没有**今天**的记录；
+- 签到已手动完成时，抽奖仍要跑；抽奖失败也不能把签到的 `success` 冲掉；
+- 两者共用 9341 端口与 `DuMate.exe`，但**只有 `dumate` 负责端口自愈/重启**；
+  `dumate-lottery` 显式关闭 `restart_*`，避免同一天重复打断用户。
+  `test_auto_restart_permission_is_symmetric...` / `test_debug_ports_are_distinct...`
+  已按「同一客户端可共端口」的语义改写，并用反向断言钉住这一点。
+
+**接口**（客户端自己的桥 `window.electronAPI.bceConsoleRequest`，非裸 fetch）：
+- `GET  /api/dumate/activity/growth-plan/draw/status` → `remaining_draws` / `prizes` / `my_prizes`
+- `POST /api/dumate/activity/growth-plan/draw`（header `X-Bce-Request-Id: uuid`）
+- `POST /api/dumate/activity/growth-plan/prize/claim`（**不用**：实物奖要手机号，交给用户）
+
+**判据与取舍**：
+- `drawnToday` = `my_prizes` 中存在 `draw_time` 为本地今天的记录；**不能**用
+  `remaining_draws > 0` 判「今天没抽」——任务奖励次数会累计。
+- 每天只抽 1 次，避免 11 个触发器把攒下的次数一天烧光；剩余次数留手动/以后扩展。
+- `410112 = 抽奖次数不足` 按 `no_action` 处理（次数还没发下来），不记失败、不熔断。
+- 实物奖 `PHYSICAL` 只提示"去活动页填手机号"，**不自动提交 contact**（猜手机号 = 碰用户隐私）。
+- `client.qq_note: true`：驱动的 `CheckinResult.detail.qq_note` 带奖品文案，
+  `notify._qq_message` 拼进 QQ 正文。没有这个开关，手机上只能看到"已签到"，看不到"中了啥"。
+
+**真机证据（2026-12-07）**：当天 11:08 已手动抽中「搭子Pro月卡」，
+`remaining_draws=0`、`my_prizes[0].draw_time=2026-12-07T03:08:19Z`；
+驱动跑 `--only-site dumate-lottery --now` → `already | 今日已抽奖：搭子Pro月卡`，
+未重复调 draw；`claim_js` 在 0 次时返回 `{"code":410112,"message":"抽奖次数不足"}`，
+确认写接口不依赖额外风控参数。

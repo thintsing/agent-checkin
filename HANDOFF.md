@@ -7,6 +7,182 @@
 
 ---
 
+## [2026-12-07 11:35] WorkBuddy(阿拾) —— 新增 DuMate「好运充能站」每日抽奖（独立站点）；奖品结果进 QQ
+
+**需求**：大哥要「百度搭子」每天抽奖一次，和签到同界面，抽完 QQ 通知中奖结果。
+
+### 认定
+`recipes/dumate.yaml` 头注释本来就写着「DuMate（百度搭子）」；机器上**没有**叫"百度搭子"的
+独立客户端，只有 DuMate（`%LOCALAPPDATA%\Programs\DuMate`）。签到已有，抽奖是同一个活动
+界面里的「好运充能站」。
+
+### 真机取证（2026-12-07，只读 + 一次 0 次抽奖的写请求）
+前端包 `app.asar/frontend/static/js/index.45bc9b92.js` 里的常量：
+| 动作 | 路径 |
+|---|---|
+| 状态 | `GET /api/dumate/activity/growth-plan/draw/status` |
+| 抽奖 | `POST /api/dumate/activity/growth-plan/draw`（header `X-Bce-Request-Id: uuid`） |
+| 实物奖填手机号 | `POST /api/dumate/activity/growth-plan/prize/claim`（**本配方不做**） |
+
+- status 返回 `remaining_draws`、`prizes[]`、`my_prizes[]`（含 `draw_time` / `prize_name` /
+  `prize_type` / `prize_value` / `status`）。
+- 剩余 0 时 draw 返回 `{"code":410112,"message":"抽奖次数不足"}` ⇒ 写接口只靠 uuid 就能打通，
+  **不需要**复刻 `riskContext`；410112 是"没次数"，不是故障。
+- 当天 11:08 大哥已手动抽中「搭子Pro月卡」：`remaining_draws=0`、
+  `my_prizes[0].draw_time=2026-12-07T03:08:19Z`。
+
+### 设计：为什么独立成站点 `dumate-lottery`
+- 判据不同：签到看 `hasIssued`；抽奖看 `my_prizes` 里有没有**今天**的记录。
+  **不能**用 `remaining_draws > 0` 判"今天没抽"——任务奖励的次数会累计。
+- 签到已手动完成时抽奖仍要跑；抽奖失败也不能把签到的 `success` 冲掉。
+- 与 `dumate` 共用 9341 / `DuMate.exe`，但**只有 dumate 负责端口自愈/重启**；
+  `dumate-lottery` 显式关 `restart_on_bind_failure` / `restart_when_portless`，
+  避免同一天重复打断用户。
+- 每天只抽 **1 次**（用户口径"天天抽"），避免 11 个触发器把攒下的次数一天烧光。
+- 实物奖 `PHYSICAL` 只提示「去活动页填手机号」，**不自动提交 contact**。
+- `client.qq_note: true`：驱动把结果文案放进 `detail.qq_note`，`notify._qq_message`
+  拼进 QQ 正文；没有它手机上只能看到"已签到"，看不到"中了啥"。
+
+### 改动
+| 文件 | 动作 |
+|---|---|
+| `recipes/dumate-lottery.yaml` | 新站点：status/claim 两段 JS、`checked_in_flag: drawnToday`、`qq_note: true`；不重启/不关客户端 |
+| `src/checkin/drivers/client_claim.py` | bridge 的 `data.message` 作为结果文案（already/success 都读）；`c.qq_note` 时写入 `detail.qq_note` |
+| `src/checkin/core/notify.py` | `_qq_message` 追加各站点的 `detail.qq_note`（奖品文案进 QQ） |
+| `tests/test_core.py` | ① status message + qq_note；② 复核 status 的 message 作为 success 文案；③ QQ 正文含奖品；④ 端口互斥按"同一客户端可共端口"改写；⑤ 重启对称性守卫显式排除 `dumate-lottery` |
+| `tests/test_new_sites.py` | 抽奖站点 4 条守卫（共用 9341、走 bceConsoleRequest、判据是 my_prizes、qq_note） |
+| `src/checkin/__main__.py` | 状态表站点列宽 14→16（`dumate-lottery` 14 字符会把模式挤在一起） |
+
+### 验证
+- **Ran 380 tests / OK**；两条 QQ 文案守卫故意改坏 → 2 FAIL，改回全绿。
+- 真机 `--only-site dumate-lottery --now` → `already | 今日已抽奖：搭子Pro月卡`，
+  **没有重复调 draw**；QQ 推送成功（正文含奖品，有单测钉住）。
+- `claim_js` 真机在 0 次时返回 `{"code":410112,"message":"抽奖次数不足"}`，语法与错误分支通过。
+- `--status` 9 站，`dumate-lottery` 今日 `已完成`。
+
+### 明天验收
+每日 0 点发 1 次抽奖机会；下一轮 10:05–11:00 窗口会自动抽。
+**今天已经抽过，所以今天不会再有动作**——明天首轮才是真实「抽奖 + 中奖通知」的验收。
+
+### 未做
+- **未提交未推送**（recipe / driver / notify / tests / 入口 + 文档）。
+- 若想"把攒下的次数一次抽完"，把 `claim_js` 改成循环即可，但需要防 11 个触发器重复消耗；
+  当前按"每天 1 次"实现。
+
+---
+
+## [2026-12-01 20:50] WorkBuddy(阿拾) —— 全站体检：5 站真 success + TeleAgent already；修 TeleAgent「菜单 toggle + 异步渲染」，Qoder 两站改资格预检（停止 20+ 次无效 UI 点击）
+
+**现象**：大哥报「修复签到程序，看看哪些自动化失败了」。`--status` 里 qoder / qoder-intl
+未完成，其余 6 站显示已完成（其中 TeleAgent 是 `already`，14:05 才看到「今日已领」）。
+
+### 今日结果
+| 站点 | 结果 | 说明 |
+|---|---|---|
+| doubaowork | **success** 10:29 | 11-30 的 710010702 闸门后来自己开了（14:00 already） |
+| dumate / minimax-code / trae / workbuddy | **success** | 正常 |
+| teleagent | **already** 14:05 | 10:37–13:43 连续 no_action，14:05 读到「今日已领」（用户手动领过）|
+| qoder / qoder-intl | no_action 全天 | 连续第 12 天；外部资格问题，详见下 |
+
+### TeleAgent：真代码缺陷（已修）
+真机 UIA 取证：账户菜单打开后，树里有 `TextControl '积分福利社'`、`TextControl '今日已领'`，
+**没有 ButtonControl**；驱动的 `_find_claim` 按 `Name` 匹配（不区分控件类型）本来是能命中的，
+但有两个缺陷叠在一起：
+
+1. **账户菜单是 toggle**：菜单已经开着时，`_open_account_menu` 再点账号入口会把它**关掉**，
+   随后自然读不到按钮（MEMORY 里"弹出层 toggle 先 ESC 归零"的老坑，UIA 这条没落实）。
+2. **菜单内容异步渲染**：`settle_sec=1.6` 后只查**一次**按钮，没加载完就判 no_action。
+
+修复（`src/checkin/drivers/uia_client.py`）：
+- 新增 `_menu_is_open()`：用配方 `menu_entry_text: '积分福利社'` 当哨兵；已开就**不再点入口**。
+- 新增 `_wait_claim()`：每 0.4s 轮询，直到 `search_timeout_sec=8s`，不再单次定生死。
+- 点击后的复核阶段同样先判菜单是否已开，避免复核时把菜单 toggle 关掉。
+
+真机验证：故意把菜单留在打开状态，直接调 UIA 驱动 → `already | 今日已领（今日已领），未重复点击`，
+没有再点账号入口。**明天 09:55 首轮才是「立即领取」路径的最终验收**。
+
+### Qoder 两站：外部资格，不是界面改版（已改报错口径 + 停止无效点击）
+真机日志（CN 与 intl 完全一致）：
+- `[Auth] Account plan request completed {... "userType":"personal_standard","isHighestTier":false}`
+- `[Campaign] 通知状态已更新 {"hasClaimableCampaign":false,"shouldShowCampaignPopup":false}`
+- `[Campaign] 活动 Surface 已打开 {"claimable":false,...}`
+
+⇒ 2026-11-19 官方规则收紧后，体验版免费号**不在资格内**；活动没下架，账号升级/试用即恢复。
+旧日志写「活动页里找不到领取按钮（客户端可能已升级改版）」会把外部资格问题伪装成代码缺陷。
+
+修复（`src/checkin/drivers/client_claim.py` + 两个配方）：
+- 新增 `_eligibility_from_log()`：读 `[Auth]` 最近一次档位，`fresh` 只认**本活动窗口内**的日志。
+- 新增 `_ineligible()`：只认 `personal_standard` + `isHighestTier=false` 这一种实测挡位；
+  userType 变化或 `isHighestTier=true` 自动放行（不写死"永远不签"）。
+- 配方加 `eligibility_check: true`（CN / intl 都显式开），命中时直接报
+  「账号不在活动资格内…升级/试用后自动恢复」，**不再点 20+ 次菜单/活动页**。
+- 真机：两站各 <1s 返回 no_action（原来 ~30s 且一路点入口）。
+
+### 验证
+- **Ran 373 tests / OK**（368 + 5：TeleAgent 菜单哨兵 / 按钮轮询、Qoder 资格解析 / 升级放行、
+  两站配方开关）。
+- 三条新守卫均做过「故意改坏 → 变红（2 fail + 1 error）→ 改回 → 全绿」。
+- 真机：TeleAgent `already` 路径通过；Qoder 两站预检通过。
+
+### 遗留
+- Qoder 仍会每天 11 次 no_action（每次 <1s、不再点 UI），且每日缺口播报仍写「漏签 12 天」。
+  若嫌吵，可加"无资格站点不计缺口"，未做，等大哥定。
+- **未提交未推送**：9 个文件（含 11-30 豆包修复 + 本轮两个修复）。
+
+---
+
+## [2026-11-30 11:35] WorkBuddy(阿拾) —— 豆包 710010702 真机定位（闸门未开）+ 修掉 target 被换导致的误熔断；11:30 仍未开闸，等 12:00 起自动重试
+
+**现象**：大哥报「豆包还是签到不了」。今天 10:53 / 11:00 两次都是
+`bridge 被拒 → 点页面「立即签到」→ no_action | 复核未确认已签`；11:07 第二次补领直接
+`error | 500 No such target id: B0FD...`。`state` 里 `failures: 1`、`last_done_date` 停在 11-29。
+
+### 真机取证（11:15–11:17，CDP 9342，全程只读 + 一次页面自己的点击）
+| 项 | 结果 |
+|---|---|
+| 页面按钮 | 真实 `BUTTON`，`立即签到`，`disabled=false`，可点 |
+| `detail.tasks` | `daily_signin` 在，`task_status=1`（未签） |
+| `daily_checkin` | `continuous_days=40`、`last_checkin_date=2026-11-29`、`reward_amount=400`（周一翻倍） |
+| 累计额度 | 9700（11-29 那 200 已到账，今天未加） |
+| 页面自己的请求 | XHR `POST /alice/ug/campaign/landing/checkin`，body `{"scene":"pc_incentive_task_mvp_v3"}` → HTTP 200、**`code=710010702` / `msg=系统错误`** |
+| 客户端主窗口原生按钮 | 左下「今日签到领 400 额度」气泡里的真 `BUTTON`，点击同样回 **710010702**；它的 URL 是桌面端 `aid=1044603` / `device_id` 非空 / `client_platform=pc_client`，与标签页的 web 端参数不同 —— **两条链路同一个拒绝码** |
+| 页面提示 | 「签到失败，请稍后重试」 |
+
+⇒ **不是按钮点不动，也不是驱动没跑**：页面自己的请求就被服务端拒了，710010702 = 每日闸门未开
+（11-05 / 11-09 已定案）。`detail` 里没有任何「开闸时间」字段，只能重试覆盖。
+11:30 / 11:44 手动 / 12:00 / 12:30 / 13:00 **五次都是 710010702**
+⇒ 今天开闸晚于 13:00（历史区间 10:20–14:32 漂移；11-09 周一约 11:56 才开）。
+12:00 之后没有再出现 `No such target id`，说明 `open_target` 的存活复查修复生效。
+客户端自己的前端日志也同码：
+`saman_frontend_2026.1130.0.log` → `sidebar_card_popup_check_in_failed`，
+`code=710010702, message=系统错误, logId=20261130120048F13792452ADEBDA5DE78`，
+`outcome=toast_error` ⇒ 不是驱动层问题，报障时可带这个 logId。
+
+### 代码修复（这次真正能防「越修越糟」的两处）
+| 文件 | 动作 |
+|---|---|
+| `src/checkin/browser/cdp.py` | `open_target` 在 3s settle 后**再查一次 target 存活**；被客户端换掉/关掉就重开一次，仍死才认输。修掉 `500 No such target id` 被记成 `error`、三次熔断后把 11:30/12:00… 的补领机会全部掐掉的缺陷（2026-11-30 真机事故） |
+| `src/checkin/drivers/client_claim.py` | 按钮兜底点击前装 XHR/fetch 观察器（**只抄页面自己的请求，不伪造参数**）；复核失败时把 `server_code` / `server_message` / `deferred` 写进日志与 detail；命中配方 `defer_codes`（710010702）时措辞改成「暂未开放，留待后续触发重试」，不再把服务端的 `system error` 原样抛给用户。成功判定仍然只认 `status_js` 复核 |
+| `tests/test_core.py` | 两条新守卫：① 页面回 710010702 时必须带出 code 且标 `deferred`；② `open_target` 在 settle 期 target 消失时必须重开（`T1` 死 → 返回 `T2`） |
+
+### 验证
+- **Ran 368 tests / OK**；两条新守卫都做过「故意改坏 → 变红 → 改回 → 全绿」。
+- 11:30 真机 run 用的就是新代码，日志首次写出：
+  `页面签到请求响应：http=200 code=710010702 message=system error`
+  → `no_action | 服务端提示暂未开放（code=710010702），留待后续触发重试`。
+- 11:31 手动 `--now` 被 `run.lock` 正确拒绝（11:30 那轮还在跑），**没有抢跑/并发**。
+
+### 今天还剩的机会
+12:00 / 12:30 / 13:00 / 13:30 / 14:00 / 14:30 / 15:00 / 21:00（共 8 次）。
+每次都会走新代码，闸门一开就点「立即签到」并复核到账；成功会推 QQ。
+若 15:00 / 21:00 仍是 710010702，那就不是「开闸晚」，需要另查账号/活动规则。
+
+### 未做
+- **未提交未推送**（`HANDOFF.md` / `cdp.py` / `client_claim.py` / `test_core.py` 四个文件本地改动，等大哥发话）。
+- 其他遗留同上：Qoder A/B/C 降噪、误装技能手点移除、桌面重复 `TeleAgent.lnk`。
+
+---
+
 ## [2026-11-29 14:20] WorkBuddy(阿拾) —— 豆包工作「活动下线」是**误判**：已恢复启用 + 真机补签 success；并钉死「禁止凭一次快照停用」；验证门 366 全绿
 
 **现象**：大哥报「豆包工作也没成功 很彻底修复」。11-29 日志里 `doubaowork` **一条都没有** ——

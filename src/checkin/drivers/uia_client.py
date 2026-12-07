@@ -116,20 +116,33 @@ class UiaClientDriver(Driver):
         name, ctrl = self._find_claim(win, u, max_depth)
         menu_opened = False
         if name is None:
-            menu_opened, account = self._open_account_menu(win, u, max_depth, settle)
-            if not menu_opened:
-                return CheckinResult(
-                    recipe.id, Outcome.NO_ACTION,
-                    message="账户菜单未打开（账号入口未找到，可能未登录或已改版）",
-                    detail={"reason": "no_account_entry",
-                            "account_pattern": str(u.get("account_entry_pattern")
-                                                   or _DEFAULT_ACCOUNT_PATTERN)})
-            log.info("[%s] 已通过 UIA 打开账户菜单（入口='%s'）", recipe.id, account)
-            name, ctrl = self._find_claim(win, u, max_depth)
+            # 账户菜单是 **toggle**：已经开着时再点账号入口会把它关掉。
+            # 2026-12-01 真机：10:37–13:43 连续 no_action，14:05 才读到「今日已领」
+            # （用户手动领过）—— 一半是 toggle，一半是菜单内容异步渲染。
+            # 所以先用配方里的 `menu_entry_text` 当哨兵判断菜单是否已开，不再盲点。
+            if self._menu_is_open(win, u, max_depth):
+                menu_opened = True
+                account = str(u.get("menu_entry_text") or "(already open)")
+                log.info("[%s] 账户菜单已经打开，直接查找按钮（不再点入口，避免 toggle 关掉）",
+                         recipe.id)
+            else:
+                menu_opened, account = self._open_account_menu(win, u, max_depth, settle)
+                if not menu_opened:
+                    return CheckinResult(
+                        recipe.id, Outcome.NO_ACTION,
+                        message="账户菜单未打开（账号入口未找到，可能未登录或已改版）",
+                        detail={"reason": "no_account_entry",
+                                "account_pattern": str(u.get("account_entry_pattern")
+                                                       or _DEFAULT_ACCOUNT_PATTERN)})
+                log.info("[%s] 已通过 UIA 打开账户菜单（入口='%s'）", recipe.id, account)
+            # 菜单内容是异步渲染的：单次读不到不代表没有，轮询到 search_timeout_sec。
+            name, ctrl = self._wait_claim(
+                win, u, max_depth, float(u.get("search_timeout_sec") or 8))
             if name is None:
                 return CheckinResult(
                     recipe.id, Outcome.NO_ACTION,
-                    message="菜单已开但读不到领取按钮（可能活动未开始或界面改版）",
+                    message="菜单已开但读不到领取按钮（已等 %.0fs，可能活动未开始或界面改版）"
+                            % float(u.get("search_timeout_sec") or 8),
                     detail={"reason": "no_button", "menu_opened": True})
 
         log.info("[%s] UIA 读到按钮：%s", recipe.id, name)
@@ -165,10 +178,15 @@ class UiaClientDriver(Driver):
 
         name_after, _ = self._find_claim(win, u, max_depth)
         if name_after != claimed:
-            # 菜单会自行关闭 —— 复核必须重开一次，否则永远看不到真实状态
-            reopened, _acct = self._open_account_menu(win, u, max_depth, settle)
+            # 菜单会自行关闭 —— 复核必须确保它打开；已经开着就别再点入口，
+            # 否则 toggle 会把它关掉（2026-12-01 同一类坑）。
+            if self._menu_is_open(win, u, max_depth):
+                reopened = True
+            else:
+                reopened, _acct = self._open_account_menu(win, u, max_depth, settle)
             if reopened:
-                name_after, _ = self._find_claim(win, u, max_depth)
+                name_after, _ = self._wait_claim(
+                    win, u, max_depth, float(u.get("search_timeout_sec") or 8))
 
         if name_after == claimed:
             return CheckinResult(recipe.id, Outcome.SUCCESS,
@@ -280,6 +298,39 @@ class UiaClientDriver(Driver):
                 continue
             for child in reversed(children):
                 stack.append((child, depth + 1))
+
+    def _menu_is_open(self, win, u: Dict[str, Any], max_depth: int) -> bool:
+        """账户菜单是否已打开 —— 用配方 `menu_entry_text` 当哨兵。
+
+        为什么需要：账户菜单是 **toggle**，菜单已经开着时再点账号入口会把它关掉，
+        随后自然找不到按钮。2026-12-01 真机 10:37–13:43 连续 no_action，
+        14:05 才看到「今日已领」（用户手动领过）—— toggle 是其中一半原因。
+        """
+        marker = str(u.get("menu_entry_text") or "").strip()
+        if not marker:
+            return False
+        for el in self._walk(win, max_depth):
+            try:
+                if (el.Name or "").strip() != marker:
+                    continue
+                if getattr(el, "IsOffscreen", False):
+                    continue
+                return True
+            except Exception:                          # noqa: BLE001
+                continue
+        return False
+
+    def _wait_claim(self, win, u: Dict[str, Any], max_depth: int,
+                    timeout: float):
+        """轮询等待领取按钮出现 —— 菜单内容是异步渲染的，单次读不到不代表没有。"""
+        end = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            name, ctrl = self._find_claim(win, u, max_depth)
+            if name is not None:
+                return name, ctrl
+            if time.monotonic() >= end:
+                return None, None
+            time.sleep(0.4)
 
     def _find_claim(self, win, u: Dict[str, Any], max_depth: int):
         """精确匹配领取按钮，返回 (name, control) 或 (None, None)。

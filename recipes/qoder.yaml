@@ -101,6 +101,11 @@ client:
   process_match: 'Qoder CN.exe'
   # 客户端 userData 目录，用于零打扰预检（读 logs/<session>/main.log 的 claimable）
   data_dir: '%APPDATA%\com.qodercn.app.stable'
+  # 资格预检（2026-12-01 新增）：客户端每 5 分钟写 `[Auth] Account plan request completed`，
+  # 含 userType / isHighestTier。读到 personal_standard + isHighestTier=false 时直接
+  # 报「账号不在活动资格内」，不再打开活动页瞎点（2026-11-19 起免费体验号被排除）。
+  # 账号升级 / 规则变化后把本开关关掉即可恢复旧行为。
+  eligibility_check: true
   launch_timeout_sec: 60
   target_timeout_sec: 25
   # ---- 客户端"整天常开"场景的补救（2026-09-26 实测新增）----

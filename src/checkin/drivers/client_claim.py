@@ -97,6 +97,70 @@ _JS_CLICK = r"""
 })()
 """
 
+# 点击前后抓「页面自己发出的签到请求」的响应码。
+#
+# 为什么需要（2026-11-30 实测）：豆包工作的按钮能点、页面也弹了「签到失败，请稍后重试」，
+# 但驱动只看到 `task_status` 还是 1，于是只能报「已点击…但复核未确认已签」——
+# 分不清是闸门没开（710010702）、登录失效，还是服务端别的问题。
+# 把页面自己的 XHR/fetch 响应抄下来（**只观察，不伪造任何参数**），日志就能直接写
+# `code=710010702`，用户/维护者一眼知道该等还是该修。
+_JS_CLICK_NETLOG = r"""
+(() => {
+  if (window.__checkinClickLog) return 'already';
+  window.__checkinClickLog = [];
+  const push = (kind, url, body, status, text) => {
+    try {
+      if (!/\/checkin|\/claim|signin/i.test(url || '')) return;
+      let j = null;
+      try { j = JSON.parse(text || ''); } catch (e) {}
+      window.__checkinClickLog.push({
+        kind: kind,
+        url: String(url || '').slice(0, 300),
+        body: String(body || '').slice(0, 300),
+        http: status,
+        code: (j && typeof j.code === 'number') ? j.code : null,
+        message: (j && (j.message || j.msg)) || ''
+      });
+    } catch (e) {}
+  };
+  const of = window.fetch;
+  if (typeof of === 'function') {
+    window.fetch = async function(input, init) {
+      const url = (typeof input === 'string') ? input : (input && input.url) || '';
+      const body = init && init.body ? String(init.body) : '';
+      const r = await of.apply(this, arguments);
+      let t = '';
+      try { t = await r.clone().text(); } catch (e) {}
+      push('fetch', url, body, r.status, t);
+      return r;
+    };
+  }
+  const OX = window.XMLHttpRequest;
+  if (typeof OX === 'function') {
+    function Wrapped() {
+      const x = new OX();
+      const o = x.open, s = x.send;
+      x.open = function(m, u) { this.__m = m; this.__u = u; return o.apply(this, arguments); };
+      x.send = function(b) {
+        this.__b = b;
+        this.addEventListener('loadend', function() {
+          push('xhr', this.__u, this.__b, this.status, this.responseText);
+        });
+        return s.apply(this, arguments);
+      };
+      return x;
+    }
+    Wrapped.prototype = OX.prototype;
+    // axios 可能读 XMLHttpRequest.DONE 之类的静态常量，别把包装器做成残废
+    for (const k of Object.getOwnPropertyNames(OX)) {
+      try { if (!(k in Wrapped)) Wrapped[k] = OX[k]; } catch (e) {}
+    }
+    window.XMLHttpRequest = Wrapped;
+  }
+  return 'patched';
+})()
+"""
+
 # 「把活动入口点出来」用的点击脚本。与 _JS_CLICK 只差**找元素的方式**：
 # 客户端外壳上的入口有的只有 aria-label（『打开用户菜单』），有的只有文本
 # （『权益中心』菜单项 —— 可领时才有 aria，不可领时只有 innerText，
@@ -239,6 +303,24 @@ class ClientDriver(Driver):
             return CheckinResult(sid, Outcome.ALREADY,
                                  message=f"本窗口已领取（依据客户端日志 {lg.get('at')}）",
                                  detail={"source": "client_log", **lg})
+
+        # ①-b 资格预检（2026-12-01 新增，Qoder 专项）：
+        #    Qoder 自 2026-11-19 起不再允许 `personal_standard` / `isHighestTier:false`
+        #    的体验版免费号参与 100 Credits 活动。客户端每 5 分钟会把账号档位写进
+        #    `[Auth] Account plan request completed {...}`。读到明确的低档位时，
+        #    **不再打开活动页瞎点** —— 那不是"界面改版"，点一百次也领不到。
+        #    ⚠ 必须带 `fresh`（本窗口内的日志）：昨天的旧档位不能拿来判今天。
+        elig = (self._eligibility_from_log(c, gate)
+                if c.get("eligibility_check") else None)
+        if self._ineligible(elig):
+            log.warning("[%s] 账号不在活动资格内（userType=%s, isHighestTier=false），"
+                        "跳过 UI 尝试；升级/试用后自动恢复",
+                        sid, elig.get("user_type"))
+            return CheckinResult(
+                sid, Outcome.NO_ACTION,
+                message="账号不在活动资格内（userType=%s, isHighestTier=false），"
+                        "活动未下架；升级/试用后自动恢复" % elig.get("user_type"),
+                detail={"source": "client_log", "eligibility": elig})
 
         # ② 端口已开着（上次没关干净 / 用户自己带的端口）→ 直接接管
         if self._port_alive(port):
@@ -873,6 +955,11 @@ class ClientDriver(Driver):
         page = CDPPage(target["webSocketDebuggerUrl"])
         try:
             page.wake()
+            # 先装观察器再点：只抄页面自己发出的签到请求，不改任何参数。
+            try:
+                page.evaluate(_JS_CLICK_NETLOG, await_promise=False)
+            except Exception as e:         # 观察器装不上不影响点击主流程
+                log.debug("[%s] 安装签到响应观察器失败：%s", sid, e)
             clicked = None
             for label in labels:
                 js = _JS_CLICK.replace("__LABEL__", json.dumps(label))
@@ -894,11 +981,58 @@ class ClientDriver(Driver):
                     return CheckinResult(sid, Outcome.SUCCESS,
                                          message="已点击页面「%s」并确认到账" % clicked,
                                          detail={"click": "button-fallback"})
+
+            # 复核没通过时，把页面**自己的**请求响应带出来。
+            # 2026-11-30：豆包工作的按钮其实点了，页面也弹了「签到失败，请稍后重试」，
+            # 但旧日志只写「复核未确认」，看不出是闸门没开（710010702）还是别的问题。
+            net = self._last_click_response(page)
+            if net is not None:
+                code = net.get("code")
+                msg = str(net.get("message") or "").strip()
+                log.info("[%s] 页面签到请求响应：http=%s code=%s message=%s",
+                         sid, net.get("http"), code, msg or "-")
+                # 命中 `defer_codes`（豆包工作 710010702）= 当天闸门还没开，
+                # 不是故障。措辞写成「暂未开放」，别把服务端的 `system error`
+                # 原样抛给用户 —— 那会让人以为驱动坏了，去修一个不存在的问题。
+                defer = {str(x) for x in (c.get("defer_codes") or [])}
+                deferred = str(code) in defer
+                if deferred:
+                    message = ("已点击页面「%s」，服务端提示暂未开放（code=%s），"
+                               "留待后续触发重试" % (clicked, code))
+                else:
+                    message = ("已点击页面「%s」，服务端返回 code=%s（%s），"
+                               "复核未确认已签" % (clicked, code, msg or "无 message"))
+                return CheckinResult(
+                    sid, Outcome.NO_ACTION, message=message,
+                    detail={"click": "button-fallback", "server_code": code,
+                            "server_message": msg, "http": net.get("http"),
+                            "deferred": deferred})
             return CheckinResult(sid, Outcome.NO_ACTION,
                                  message="已点击页面「%s」，但复核未确认已签" % clicked,
                                  detail={"click": "button-fallback"})
         finally:
             page.close()
+
+    @staticmethod
+    def _last_click_response(page: CDPPage) -> Optional[Dict[str, Any]]:
+        """读 `_JS_CLICK_NETLOG` 抓到的最后一条带 `code` 的签到响应；没有则 None。
+
+        只看**页面自己发出去**的请求，不参与判定成功与否 —— 成功仍然只认
+        `status_js` 复核；这里的作用是让失败原因可读、可归档。
+        """
+        try:
+            raw = page.evaluate(
+                "JSON.stringify(window.__checkinClickLog || [])", await_promise=False)
+            items = json.loads(raw or "[]")
+        except Exception as e:             # 页面没装观察器 / 已关闭，都属正常
+            log.debug("读取页面签到响应失败：%s", e)
+            return None
+        if not isinstance(items, list):
+            return None
+        for item in reversed(items):
+            if isinstance(item, dict) and isinstance(item.get("code"), int):
+                return item
+        return None
 
     # ------------------------------------------------------ 陈旧快照复核
 
@@ -992,10 +1126,14 @@ class ClientDriver(Driver):
                                      message="客户端 bridge 无响应（status 超时或表达式异常）")
             sdata = st.get("data") if isinstance(st.get("data"), dict) else {}
             if recipe.verdict.already_checked_in(sdata):
+                msg = (str(sdata.get("message") or "").strip()
+                       or "今日已签到（客户端 bridge 状态）")
+                detail = {"source": "client_bridge",
+                          "streak_days": sdata.get("streak_days")}
+                if c.get("qq_note"):
+                    detail["qq_note"] = msg
                 return CheckinResult(sid, Outcome.ALREADY,
-                                     message="今日已签到（客户端 bridge 状态）",
-                                     detail={"source": "client_bridge",
-                                             "streak_days": sdata.get("streak_days")})
+                                     message=msg, detail=detail)
 
             claim_js = bridge.get("claim_js")
             if not claim_js:
@@ -1015,10 +1153,13 @@ class ClientDriver(Driver):
             # 3) 复核：只有**再读一次 status 确认已签**，才敢把 success 说出口。
             #    trigger 的响应体格式若将来变了（服务端改字段），这里能兜住 ——
             #    宁可多一次只读调用，也不要报一个没有证据的"成功"。
+            d2: Dict[str, Any] = {}
             if outcome == Outcome.SUCCESS:
                 st2 = self._bridge_call(page, str(bridge["status_js"]), timeout)
                 d2 = (st2 or {}).get("data")
-                if not recipe.verdict.already_checked_in(d2 if isinstance(d2, dict) else {}):
+                if not isinstance(d2, dict):
+                    d2 = {}
+                if not recipe.verdict.already_checked_in(d2):
                     log.warning("[%s] claim 报成功但复核未确认已签，降级为 no_action", sid)
                     outcome = Outcome.NO_ACTION
 
@@ -1032,7 +1173,10 @@ class ClientDriver(Driver):
             # 否则推送读起来像 bug，用户每天都要来问一次。
             defer = {str(x).strip() for x in (c.get("defer_codes") or [])}
             if zh:
-                msg = "%s（客户端 bridge）" % zh
+                # 站点可以在 status 的 data.message 里放人类可读结果（如抽奖奖品），
+                # 有就用它；没有就沿用原来的通用措辞。
+                msg = (str(d2.get("message") or "").strip()
+                       or "%s（客户端 bridge）" % zh)
             elif str(claim_code) in defer:
                 detail["deferred"] = True
                 msg = "服务端暂未开放（code=%s），留待后续窗口重试" % claim_code
@@ -1067,6 +1211,10 @@ class ClientDriver(Driver):
                 else:
                     log.info("[%s] 客户端正忙或状态不明，跳过界面刷新（服务端已确认领取）", sid)
 
+            # 只把「真结果」带进 QQ：no_action/error 的文案留给日志，
+            # 否则手机上会多出一句「未判定结果（code=410112…）」，反而更吵。
+            if c.get("qq_note") and msg and outcome in (Outcome.SUCCESS, Outcome.ALREADY):
+                detail["qq_note"] = msg
             return CheckinResult(sid, outcome, message=msg, detail=detail)
         finally:
             page.close()
@@ -1226,6 +1374,77 @@ class ClientDriver(Driver):
         parts.append(f"exe={'找到' if exe else '缺失'}")
         return CheckinResult(sid, Outcome.NO_ACTION,
                              message="[诊断] " + " · ".join(parts), detail=detail)
+
+    def _eligibility_from_log(self, c: Dict[str, Any], gate: str
+                              ) -> Optional[Dict[str, Any]]:
+        """读客户端日志里最近一次账号档位（Qoder 每 5 分钟上报一次）。
+
+        日志样例：
+            [2026-12-01T12:39:31Z] [INFO] [main] [Auth] Account plan request completed
+              {"operation":"account.getUserPlan",...,"userType":"personal_standard",
+               "isHighestTier":false,...}
+
+        `fresh` 的语义：这条档位日志是不是**本活动窗口内**写的 —— 昨天的旧档位
+        不能拿来判今天（账号可能今天升级了，反之亦然）。
+        """
+        dd = str(c.get("data_dir") or "")
+        if not dd:
+            return None
+        logs = os.path.join(expand(dd), "logs")
+        if not os.path.isdir(logs):
+            return None
+        try:
+            sessions = sorted((d for d in os.listdir(logs)
+                               if os.path.isdir(os.path.join(logs, d))), reverse=True)
+        except OSError:
+            return None
+
+        for name in sessions[:3]:                 # 只看最近几个会话，别扫全盘
+            f = os.path.join(logs, name, "main.log")
+            if not os.path.isfile(f):
+                continue
+            try:
+                text = _read_tail(f)
+            except OSError:
+                continue
+            last = None
+            for ln in text.splitlines():
+                if "[Auth]" not in ln or "Account plan request completed" not in ln:
+                    continue
+                mt = re.search(r'"userType"\s*:\s*"([^"]+)"', ln)
+                mh = re.search(r'"isHighestTier"\s*:\s*(true|false)', ln)
+                if not mt or not mh:
+                    continue
+                at = None
+                ts = re.match(r"\[(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\]", ln)
+                if ts:
+                    try:
+                        at = (datetime.fromisoformat(ts.group(1).replace("Z", "+00:00"))
+                              .astimezone(CST))
+                    except ValueError:
+                        at = None
+                last = {"user_type": mt.group(1),
+                        "is_highest_tier": mh.group(1) == "true",
+                        "at": at.strftime("%Y-%m-%d %H:%M:%S") if at else None,
+                        "_at_dt": at, "session": name}
+            if last:
+                at = last.pop("_at_dt", None)
+                last["fresh"] = self._claimed_in_window(False, at, gate)
+                return last
+        return None
+
+    @staticmethod
+    def _ineligible(elig: Optional[Dict[str, Any]]) -> bool:
+        """明确的低价档位 = 活动资格被排除（2026-11-19 官方规则）。
+
+        只认 `personal_standard` + `isHighestTier=false` 这一种**实测挡位**；
+        账号一旦升级（userType 变化或 isHighestTier=true），预检自动放行，
+        不把站点写死成"永远不签"。
+        """
+        return bool(elig
+                    and elig.get("fresh")
+                    and str(elig.get("user_type") or "") == "personal_standard"
+                    and elig.get("is_highest_tier") is False)
 
     def _log_state(self, c: Dict[str, Any], gate: str) -> Optional[Dict[str, Any]]:
         """读客户端日志，判断"**当前活动窗口**内是否已领取"。
