@@ -7,6 +7,22 @@
 
 ---
 
+## [2026-12-07 14:20] WorkBuddy(阿拾) —— 安全脱敏：公开仓库的 HANDOFF 曾写入 QQ 标识（AppSecret 未入库）
+
+大哥问「github 没把私密信息传上去吧」。核查结果：仓库是 **PUBLIC**，`HANDOFF.md` 的
+2026-10-19 交接里确实写了**真实的 QQ `user_openid`、两条 `ROBOT1.0` 回执、两个 AppID
+和机器人 id**。**`app_secret` / 密码 / 私钥没有入库**；`data/notify.json` 从未被 Git 跟踪。
+
+处置：
+- 当前 HEAD 的 6 处值已全部替换成 `<已脱敏>`；`git grep` 复核无残留。
+- **历史仍未清**：`af8d63d`（2026-10-19）及之后所有含 HANDOFF 的提交里仍有旧值。
+  要从公开历史移除，必须 rewrite + force push；未擅自执行，等大哥决定。
+- 仓库当前 0 fork / 2 star；这些标识自 10-19 起已公开。
+- 未改仓库可见性、未重置 AppSecret（它没泄露）。若大哥要更稳，可以在 QQ 开放平台
+  重置 AppSecret 并更新本机 `data/notify.json`。
+
+---
+
 ## [2026-12-07 11:35] WorkBuddy(阿拾) —— 新增 DuMate「好运充能站」每日抽奖（独立站点）；奖品结果进 QQ
 
 **需求**：大哥要「百度搭子」每天抽奖一次，和签到同界面，抽完 QQ 通知中奖结果。
@@ -1403,8 +1419,8 @@ _resume_broken_port  lines 297- 363   ← ④ 就躲在这里面
 
 ## [2026-10-19 14:20] WorkBuddy(阿拾) —— ✅ **QQ 推送全程打通**（卡了六轮的 openid 拿到了）
 
-**结果先说**：`user_openid=003B2CD46F9E6CF10B5D428FE5E35363` 已回填
-`data/notify.json`，**实测推达**（回执 `ROBOT1.0_...`）。明天起签到结论会直接到 QQ，
+**结果先说**：`user_openid=<已脱敏>` 已回填
+`data/notify.json`，**实测推达**（回执 `<已脱敏>`）。明天起签到结论会直接到 QQ，
 且推送全程走 HTTP `/v2/users/{openid}/messages`，**再也不碰 WebSocket**。
 
 ### 这一轮的突破点：先数了个数，再谈原因
@@ -1441,9 +1457,9 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 | 步骤 | 结果 |
 |---|---|
-| 凭据 | token OK；`/users/@me` ⇒ `checkin_inform`（id=12459716709691324331） |
+| 凭据 | token OK；`/users/@me` ⇒ `checkin_inform`（id=<已脱敏>） |
 | 事件 | `C2C_MESSAGE_CREATE` ⇒ `user_openid` 抓到并自动回写（键=`user_openid`） |
-| 单条推送 | `_push_qq` → `HTTP 200`，回执 `ROBOT1.0_Na3MgT3F9f9HP7fyXvkWiLzAsra7IW2` |
+| 单条推送 | `_push_qq` → `HTTP 200`，回执 `<已脱敏>` |
 | 中文正文 | push 成功；`_qq_message` ⇒ `【每日签到 10-19】今日无需动作 ｜另：qoder 昨日漏签` |
 | 生产函数 | `notify_results(results, root=...)` → 回执 `...FXaXytVYx`，中文无乱码 |
 | 真实跑一遍 | `--now` ⇒ 三站今日已完成 ⇒ **有意不重复通知**（设计与 HANDOFF 10-17 一致） |
@@ -1460,7 +1476,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ## [2026-10-19 11:50] WorkBuddy(阿拾) —— openid 抓取失败的真凶不是抢线，是**从没发过心跳**
 
-承接上一条：换了专用机器人（`1905833867`，32 位 Secret 立刻拿到 token，
+承接上一条：换了专用机器人（AppID `<已脱敏>`，32 位 Secret 立刻拿到 token，
 与 WorkBuddy 那个 AppID 不是同一个），**但照样"连上 → 几秒就断"，三轮 240/150/300s 零命中**。
 
 一度以为专用机器人也抢不到。计时后发现蹊跷：300s ÷ 5 次重连 ≈ **每条存活 60 秒**，
@@ -1511,7 +1527,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 
 ### 一、进展：凭据这一层已打通
 
-大哥给了 AppID `1903735114` + Secret。第一次给的 Secret（16 位）被平台拒：
+大哥给了 AppID `<已脱敏>` + Secret。第一次给的 Secret（16 位）被平台拒：
 `{"code":100016,"invalid appid or secret}`。判据链：
 - 本地自检：Secret 16 位纯 ASCII、无空白无隐藏字符 ⇒ 不是写入带脏字符
 - **AppID 确认有效** —— 本机 `~/.workbuddy/agent-im-bindings.json` 里就是这个 AppID，
