@@ -75,6 +75,19 @@ class TestMiniMaxCodeRecipe(unittest.TestCase):
         self.assertIn("d.is_today === true", js)
         self.assertIn("d.status === 3", js)
 
+    def test_status_5xx_is_retried_and_does_not_fire_a_blind_claim(self):
+        """2026-12-11 真机：服务端间歇 500（1406011050）。
+
+        单次失败就放弃会白漏一天；而 status 都失败还发 claim 只是多一次写请求。
+        配方必须：① status 对 5xx 做退避重试；② 开启 status_error_stops_claim。
+        """
+        self.assertIs(self.r.client.get("status_error_stops_claim"), True)
+        js = str(self.r.client["bridge"]["status_js"])
+        self.assertIn("for (let i = 0; i < 3; i++)", js)
+        self.assertIn("http_status", js)
+        self.assertIn("server_code", js)
+        self.assertIn("1406011050", _recipe_text("minimax-code.yaml"))
+
     def test_never_closes_the_users_app(self):
         self.assertIs(self.r.client["close_after"], False,
                       "用户全天在用的桌面应用，close_after 代码默认是 true，必须显式关掉")

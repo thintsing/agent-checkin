@@ -1125,6 +1125,21 @@ class ClientDriver(Driver):
                 return CheckinResult(sid, Outcome.ERROR,
                                      message="客户端 bridge 无响应（status 超时或表达式异常）")
             sdata = st.get("data") if isinstance(st.get("data"), dict) else {}
+            # status 都读失败时不要盲发 claim：2026-12-11 MiniMax 服务端连续回
+            # HTTP 500（1406011050），旧逻辑仍会再发一次 POST claim，纯属多一次
+            # 无谓写请求。配方显式开启才生效，避免改变其它站点的既有语义。
+            if bool(c.get("status_error_stops_claim")) and st.get("code") not in (0, None):
+                code = st.get("code")
+                err = str(sdata.get("message") or sdata.get("error") or "").strip()
+                outcome = recipe.verdict.map(None, code) or Outcome.NO_ACTION
+                return CheckinResult(
+                    sid, outcome,
+                    message="客户端 bridge status 读取失败（code=%s%s）"
+                            % (code, ("，" + err) if err else ""),
+                    detail={"source": "client_bridge", "status_code": code,
+                            "status_error": err,
+                            "status_http": sdata.get("http_status"),
+                            "status_server_code": sdata.get("server_code")})
             if recipe.verdict.already_checked_in(sdata):
                 msg = (str(sdata.get("message") or "").strip()
                        or "今日已签到（客户端 bridge 状态）")

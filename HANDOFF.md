@@ -7,6 +7,49 @@
 
 ---
 
+## [2026-12-11 11:15] WorkBuddy(阿拾) —— MiniMax Code 未签到：服务端 status/claim 500；加 5xx 重试 + status 失败不再盲发 claim
+
+**现象**：大哥报 minimax-code 没自动签到。今天 10:54 / 11:00 两次都是
+`no_action | 客户端 bridge 返回未判定结果（code=-1）`，`state.last_done_date` 停在 12-10。
+
+### 真机取证
+- 客户端 UA 已从 3.1.16 升到 **3.1.24**，但 `req(98304).ZP` **仍在**（`get/post` 都是函数），
+  **不是模块号漂移**。
+- 客户端 `api-12-11.log`：`signin/status` 与 `signin/claim` 均 **HTTP 500**，
+  `base_resp.status_code=1406011050` / `Something went wrong. Please try again later.`；
+  同一时刻 `signin/config` 200。
+- 响应头带 Akamai `_abck=...~-1`，但更关键的是：**页面 reload 后，客户端自己发的
+  `signin/status` 也是 500**（config 200 → status 500）⇒ 不是我们的 bridge 参数问题，
+  是 MiniMax 服务端/账号侧。
+- 今天最后一次成功 status（11:05:38）显示第 2 天 `status=2`（可签），随后立即转 500。
+
+### 代码修复
+| 文件 | 动作 |
+|---|---|
+| `recipes/minimax-code.yaml` | `status_js` 对 5xx/网络错误做 **3 次退避重试**（2s/4s），4xx 不重试；失败时把 `http_status` / `server_code` / `message` 带出来；`claim_js` 同样带服务端 message；新增 `status_error_stops_claim: true` |
+| `src/checkin/drivers/client_claim.py` | status 返回非 0 且配方开启该开关时，**直接返回**、不再盲发 claim（旧逻辑会多一次无谓 POST）；detail 带 `status_http` / `status_server_code` |
+| `tests/` | ① status 失败不得调 claim；② MiniMax 配方必须有 3 次重试与 `status_error_stops_claim` 开关 |
+
+### 验证
+- **Ran 382 tests / OK**；两条新守卫故意改坏 → 2 FAIL，改回全绿。
+- 真机跑新逻辑：两轮共 6 次 status 重试全部 500，最后报
+  `客户端 bridge status 读取失败（code=-1，Something went wrong...）`；
+  客户端 `api-12-11.log` 确认**没有新增 POST /signin/claim**。
+
+### 11:20 重启客户端后：签上了（结论修正）
+大哥重启 MiniMax Code 刷新了 auth/session，再跑新逻辑：
+- `11:20:45.394 status 200` → `11:20:45.897 claim 200` → `11:20:46.4 复核 200`
+  （`api-12-11.log`）；驱动 `=> success | 已领取（客户端 bridge）`，QQ 推送成功。
+- `state`：`streak=23`、`last_done_date=2026-12-11`、`last_done=success`。
+- 11:20:52 界面 reload 后 status 又出现 500 ⇒ 服务端仍会间歇抖动，但**今天的 claim 已落账**。
+- ⇒ **结论修正**：11:15 前连续 500 与旧 session 有关；"重启客户端"是有效恢复手段。
+  代码里的 3 次重试与 `status_error_stops_claim` 仍然保留（防抖动、防盲写）。
+
+### 提交
+- **已提交推送**（见 git log 最新一条；4 个源码/配方/测试文件 + 本 HANDOFF）。
+
+---
+
 ## [2026-12-07 14:20] WorkBuddy(阿拾) —— 安全脱敏：公开仓库的 HANDOFF 曾写入 QQ 标识（AppSecret 未入库）
 
 大哥问「github 没把私密信息传上去吧」。核查结果：仓库是 **PUBLIC**，`HANDOFF.md` 的

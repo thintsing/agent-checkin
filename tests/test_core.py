@@ -3237,6 +3237,24 @@ class TestClientBridge(unittest.TestCase):
         self.assertEqual(res.outcome, Outcome.ALREADY)
         self.assertEqual(calls, ["S()"], "已签时只该读 status，不得触碰 claim")
 
+    def test_status_error_can_stop_claim(self):
+        """status 读失败时不要盲发 claim（2026-12-11 MiniMax 服务端 500）。
+
+        旧逻辑只判 `already_checked_in`，status 返回 -1 仍会再 POST 一次 claim；
+        服务端已经 500 时，那只是多一次无谓写请求。配方用
+        `status_error_stops_claim: true` 显式开启才生效。
+        """
+        from checkin.core.models import Outcome
+        calls, _ = self._patch(lambda e: {"code": -1, "data": {
+            "message": "Something went wrong. Please try again later.",
+            "http_status": 500}})
+        r = self._recipe(status_error_stops_claim=True)
+        res = self._driver()._claim_via_bridge(r, r.client, 1, "m", r.client["bridge"])
+        self.assertEqual(res.outcome, Outcome.NO_ACTION)
+        self.assertEqual(calls, ["S()"], "status 失败后不得再调 claim")
+        self.assertIn("Something went wrong", res.message)
+        self.assertEqual(res.detail.get("status_http"), 500)
+
     def test_status_message_and_qq_note_are_carried(self):
         """status 的 data.message 要能当人话结果（抽奖奖品），并可进 QQ。
 

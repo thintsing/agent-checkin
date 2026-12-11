@@ -79,6 +79,9 @@ client:
   # 主窗口 renderer 的 URL 特征 —— 2026-11-19 真机实测值，写错 = 永不命中
   target_match: 'app://./archon'
   main_target_match: 'app://./archon'
+  # status 读失败（如 2026-12-11 服务端 500）时不要再发 claim：
+  # 那只会多一次无谓写请求，等下一个触发窗口重试 status 才是正解。
+  status_error_stops_claim: true
 
   # ---- bridge：调客户端自己的 axios 实例，签名/公共参数全由它自己的拦截器生成 ----
   # 表达式**必须返回 JSON 字符串**（跨 CDP 边界用 returnByValue，字符串最稳），
@@ -92,15 +95,33 @@ client:
         let axios = null;
         if (req) { try { const m = req(98304); if (m && m.ZP && typeof m.ZP.get === 'function') axios = m.ZP; } catch (e) {} }
         if (!axios) return JSON.stringify({code: -1, data: {error: 'client http channel unavailable'}});
-        try {
-          const r = await axios.get('/minimax-cloud/api/v1/signin/status', {showToast: false});
-          const body = (r && r.data) || {};
-          const code = (body.base_resp && typeof body.base_resp.status_code === 'number') ? body.base_resp.status_code : -1;
-          const data = body.data || {};
-          const days = Array.isArray(data.days) ? data.days : [];
-          const checked_in = days.some(d => d && d.is_today === true && d.status === 3);
-          return JSON.stringify({code: code, data: Object.assign({}, data, {checked_in: checked_in})});
-        } catch (e) { return JSON.stringify({code: -1, data: {error: String(e)}}); }
+        // 2026-12-11 真机：服务端间歇 500（1406011050），单次失败就放弃会白漏一天。
+        // 只对 5xx / 网络错误做 3 次退避重试；4xx（鉴权/参数）不重试。
+        let last = null;
+        for (let i = 0; i < 3; i++) {
+          try {
+            const r = await axios.get('/minimax-cloud/api/v1/signin/status', {showToast: false});
+            const body = (r && r.data) || {};
+            const code = (body.base_resp && typeof body.base_resp.status_code === 'number') ? body.base_resp.status_code : -1;
+            const data = body.data || {};
+            const days = Array.isArray(data.days) ? data.days : [];
+            const checked_in = days.some(d => d && d.is_today === true && d.status === 3);
+            return JSON.stringify({code: code, data: Object.assign({}, data, {checked_in: checked_in})});
+          } catch (e) {
+            last = e;
+            const http = e && e.response && e.response.status;
+            if (http && http < 500) break;
+            if (i < 2) await new Promise(resolve => setTimeout(resolve, 2000 + i * 2000));
+          }
+        }
+        const resp = last && last.response;
+        const br = (resp && resp.data && resp.data.base_resp) || {};
+        const msg = br.status_msg || (last && last.message) || String(last);
+        return JSON.stringify({code: -1, data: {
+          error: String(last), message: msg,
+          http_status: resp ? resp.status : null,
+          server_code: br.status_code
+        }});
       })()
     claim_js: |
       (async () => {
@@ -115,7 +136,14 @@ client:
           const body = (r && r.data) || {};
           const code = (body.base_resp && typeof body.base_resp.status_code === 'number') ? body.base_resp.status_code : -1;
           return JSON.stringify({code: code, data: body.data || {}});
-        } catch (e) { return JSON.stringify({code: -1, data: {error: String(e)}}); }
+        } catch (e) {
+          const resp = e && e.response;
+          const br = (resp && resp.data && resp.data.base_resp) || {};
+          return JSON.stringify({code: -1, data: {
+            error: String(e), message: br.status_msg || (e && e.message) || '',
+            http_status: resp ? resp.status : null, server_code: br.status_code
+          }});
+        }
       })()
     bridge_timeout_sec: 25
 
